@@ -171,6 +171,11 @@ pub trait TorrentStorage: Send + Sync {
 
     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()>;
 
+    /// Remove the torrent's output folder if empty, when requested by the session.
+    fn remove_output_folder_if_empty(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// E.g. for filesystem backend ensure that the file has a certain length, and grow/shrink as needed.
     fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()>;
 
@@ -219,6 +224,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {
         (**self).remove_directory_if_empty(path)
+    }
+
+    fn remove_output_folder_if_empty(&self) -> anyhow::Result<()> {
+        (**self).remove_output_folder_if_empty()
     }
 
     fn init(

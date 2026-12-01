@@ -27,7 +27,9 @@ Las secciones F1–F15 conservan la evidencia de cada integración; C1–C6 docu
 
 Las operaciones sobre rutas de un torrent usan un descriptor de directorio compartido y `cap-std`, incluyendo creación, reapertura, restauración y borrado. Las lecturas y escrituras posteriores usan el descriptor del archivo abierto. La carpeta raíz elegida por el usuario es la frontera de confianza; los enlaces relativos que permanecen dentro de ella son admisibles. Esto no intenta aislar hardlinks ni un actor que pueda modificar directamente cualquier archivo del usuario.
 
-Self-review: la primera implementación tenía un bypass de `O_NOFOLLOW` cuando la raíz terminaba en `/`, generado por `join("")`. La regresión falló; normalizar componentes antes de abrir la raíz corrigió el defecto. Se conserva la carpeta raíz vacía al borrar, porque resolver de nuevo su nombre podría borrar una carpeta distinta tras un rename. Los descendientes del torrent sí se eliminan. La raíz se fija al abrirla; la prueba de sustitución verifica que el borrado sigue el directorio original.
+Self-review: la primera implementación tenía un bypass de `O_NOFOLLOW` cuando la raíz terminaba en `/`, generado por `join("")`. La regresión falló; normalizar componentes antes de abrir la raíz corrigió el defecto. La raíz se fija al abrirla y la prueba de sustitución verifica que el borrado de los archivos sigue el directorio original.
+
+Al borrar los datos de un torrent con varios archivos, TorrentCat elimina también su carpeta si queda vacía y su nombre aún corresponde al directorio abierto. La comprobación de identidad precede al borrado.
 
 Pruebas: enlaces absolutos y relativos de archivo/directorio, creación y reutilización, raíz simbólica, restauración, sustitución de raíz/descendiente antes de borrar, y 500 aperturas/escrituras/borrados durante intercambios concurrentes. Los archivos externos conservan contenido, tamaño y existencia. Todas las pruebas utilizan directorios temporales sin trackers externos.
 

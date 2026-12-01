@@ -103,6 +103,14 @@ impl FilesystemStorage {
             .unwrap_or(Path::new("."));
         let parent = self.root.open_dir(parent)?;
         let name = path.file_name().context("entry has no filename")?;
+        Self::remove_entry_from_parent(parent, name, directory)
+    }
+
+    fn remove_entry_from_parent(
+        parent: Dir,
+        name: &std::ffi::OsStr,
+        directory: bool,
+    ) -> anyhow::Result<()> {
         let result = if directory {
             parent.remove_dir(name)
         } else {
@@ -200,11 +208,44 @@ impl TorrentStorage for FilesystemStorage {
 
     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {
         if path.as_os_str().is_empty() {
-            // Do not re-resolve and delete the ambient root: it may now name a
-            // different directory. Torrent-owned descendants are removed below.
             return Ok(());
         }
         self.remove_entry(path, true)
+    }
+
+    #[cfg(unix)]
+    fn remove_output_folder_if_empty(&self) -> anyhow::Result<()> {
+        use cap_std::fs::MetadataExt;
+        use std::io::ErrorKind::NotFound;
+
+        let Some(name) = self.output_folder.file_name() else {
+            return Ok(());
+        };
+        let parent = self
+            .output_folder
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = match Dir::open_ambient_dir(parent, cap_std::ambient_authority()) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let entry = match parent.symlink_metadata(name) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == NotFound => {
+                parent.into_std_file().sync_all()?;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // Only attempt to remove the entry if it still names the directory
+        // used for payload operations. The removal itself requires emptiness.
+        let root = self.root.dir_metadata()?;
+        if entry.is_dir() && entry.dev() == root.dev() && entry.ino() == root.ino() {
+            Self::remove_entry_from_parent(parent, name, true)?;
+        }
+        Ok(())
     }
 
     fn init(

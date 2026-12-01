@@ -1857,19 +1857,34 @@ impl Session {
                 .metadata
                 .load_full()
                 .context("metadata unavailable for removal")?;
+            let output = &handle.shared.options.output_folder;
+            // TorrentCat uses a directory named after the torrent for multifile
+            // payloads. Single files and shared session roots stay in place.
+            let remove_output_folder = metadata.info.info().files.is_some()
+                && output != &self.output_folder
+                && metadata.info.name().is_some_and(|name| {
+                    Path::new(name.as_ref())
+                        .components()
+                        .eq(output.file_name().map(Component::Normal))
+                });
+            let remove = |files: &dyn TorrentStorage| -> anyhow::Result<()> {
+                remove_files_and_dirs(&metadata.file_infos, files)?;
+                if remove_output_folder {
+                    files.remove_output_folder_if_empty().context(
+                        "could not remove torrent output folder; removal remains pending",
+                    )?;
+                }
+                Ok(())
+            };
             handle.with_state(|state| match state {
-                ManagedTorrentState::Paused(p) => {
-                    remove_files_and_dirs(&metadata.file_infos, &p.files)
-                }
-                ManagedTorrentState::Initializing(p) => {
-                    remove_files_and_dirs(&metadata.file_infos, &p.files)
-                }
+                ManagedTorrentState::Paused(p) => remove(&p.files),
+                ManagedTorrentState::Initializing(p) => remove(&p.files),
                 _ => {
                     let storage = handle
                         .shared
                         .storage_factory
                         .create(handle.shared(), &metadata)?;
-                    remove_files_and_dirs(&metadata.file_infos, &storage)
+                    remove(&storage)
                 }
             })?;
         }

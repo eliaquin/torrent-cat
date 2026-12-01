@@ -361,6 +361,76 @@ async fn duplicate_add_and_folder_layout() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_torrent_data_removes_only_empty_torrent_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("collection");
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    std::fs::write(source.join("nested/one.txt"), "one").unwrap();
+    std::fs::write(source.join("two.txt"), "two").unwrap();
+    let metadata = root.path().join("collection.torrent");
+    lava_torrent::torrent::v1::TorrentBuilder::new(&source, 16384)
+        .set_num_threads(1)
+        .build()
+        .unwrap()
+        .write_into_file(&metadata)
+        .unwrap();
+
+    for (action, keep_unrelated_file, replace_folder) in [
+        ("remove", false, false),
+        ("delete", true, false),
+        ("delete", false, true),
+        ("delete", false, false),
+    ] {
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let core = Core::new(profile.path().into(), true).await.unwrap();
+        let added = core
+            .add(
+                metadata.to_string_lossy().into(),
+                Some(downloads.path().to_string_lossy().into()),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        let id = added["id"].as_u64().unwrap() as usize;
+        core.api.session().stop().await;
+        drop(core);
+
+        let folder = downloads.path().join("collection");
+        if keep_unrelated_file {
+            std::fs::write(folder.join("keep.txt"), "keep").unwrap();
+        }
+        let core = Core::new(profile.path().into(), true).await.unwrap();
+        let payload_folder = if replace_folder {
+            let moved = downloads.path().join("moved");
+            std::fs::rename(&folder, &moved).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            moved
+        } else {
+            folder.clone()
+        };
+        core.action(id, action).await.unwrap();
+        assert!(core.api.api_torrent_list().torrents.is_empty());
+        assert!(downloads.path().is_dir());
+        if action == "remove" {
+            assert!(folder.join("nested/one.txt").is_file());
+        } else {
+            assert!(!payload_folder.join("nested").exists());
+            assert!(!payload_folder.join("two.txt").exists());
+            if keep_unrelated_file {
+                assert_eq!(std::fs::read(folder.join("keep.txt")).unwrap(), b"keep");
+            } else if replace_folder {
+                assert!(folder.is_dir(), "replacement folder should be kept");
+            } else {
+                assert!(!folder.exists(), "empty torrent folder should be removed");
+            }
+        }
+        core.api.session().stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_import_is_paused_idempotent_and_preserves_source() {
     let root = tempfile::tempdir().unwrap();
     let downloads = root.path().join("downloads");
