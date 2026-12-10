@@ -37,15 +37,19 @@ function App() {
     [filter, setFilter] = useState("all"),
     [expanded, setExpanded] = useState<number | null>(null),
     [more, setMore] = useState<number | null>(null);
+  const [selection, setSelection] = useState<Set<number> | null>(null);
   const [modal, setModal] = useState<"add" | "import" | null>(null),
     [address, setAddress] = useState(""),
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(""),
-    [remove, setRemove] = useState<Torrent | null>(null),
+    [remove, setRemove] = useState<Torrent[] | null>(null),
     [deleteData, setDeleteData] = useState(false);
   const [posters, setPosters] = useState<Record<string, string>>({});
   const [selectPlaybackFile] = useState(() => createPlaybackSelection());
   const [completion, setCompletion] = useState<{ name: string } | null>(null);
+  useEffect(() => {
+    if (page !== "home") setSelection(null);
+  }, [page]);
   useEffect(() => {
     if (!completion) return;
     const timer = window.setTimeout(() => setCompletion(null), 2500);
@@ -196,12 +200,14 @@ function App() {
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      const escapeSelection = e.key === "Escape" && target.closest(".torrent-select-cover");
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) && !escapeSelection) return;
       if (e.key === "Escape") {
         // The player owns Escape: fullscreen first, then back to the library.
         if (current.current.page === "player") return;
         setModal(null);
         setMore(null);
+        setSelection(null);
         if (current.current.page !== "home") void actions.current.back();
       }
       if ((e.metaKey || e.ctrlKey) && e.key === "v") {
@@ -253,6 +259,42 @@ function App() {
           (filter === "downloading" && status(t) === "checking")) &&
         t.name?.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
     ) || [];
+  const selectedTorrents = visible.filter((t) => selection?.has(t.id));
+  const allVisibleSelected = visible.length > 0 && selectedTorrents.length === visible.length;
+  const canDeleteData = remove?.every((t) => !t.stats?.metadata_missing) ?? false;
+  const clearSelection = () => setSelection((current) => current && new Set());
+  const requestRemoval = (torrents: Torrent[]) => {
+    if (!torrents.length || busy) return;
+    setMore(null);
+    setDeleteData(false);
+    setRemove(torrents);
+  };
+  const confirmRemoval = (torrents: Torrent[], deleteFiles: boolean) => {
+    setRemove(null);
+    const label = torrents.length === 1 ? "Removing torrent…" : `Removing ${torrents.length} torrents…`;
+    return work(label, async () => {
+      const removed = new Set<number>();
+      const failures: string[] = [];
+      for (const t of torrents) {
+        try {
+          await invoke("torrent_action", { id: t.id, action: deleteFiles ? "delete" : "remove" });
+          removed.add(t.id);
+        } catch (e) {
+          failures.push(torrents.length === 1 ? String(e) : `${t.name}: ${String(e)}`);
+        }
+      }
+      setSelection((current) => {
+        if (!current || !removed.size) return current;
+        const remaining = new Set([...current].filter((id) => !removed.has(id)));
+        return remaining.size ? remaining : null;
+      });
+      if (failures.length) {
+        report(torrents.length === 1
+          ? failures[0]
+          : `Could not remove ${failures.length} of ${torrents.length} torrents. ${failures[0]}`);
+      }
+    });
+  };
   return (
     <div className={`app view-${page} is-darwin is-focused`}>
       <header className="header" data-tauri-drag-region>
@@ -319,7 +361,11 @@ function App() {
                   ["paused", "pause_circle_outline", "Paused"],
                 ] as const).map(([id, icon, label]) => (
                   <button key={id} aria-pressed={filter === id}
-                    onClick={() => { setFilter(id); setMore(null); }}>
+                    onClick={() => {
+                      if (id !== filter) clearSelection();
+                      setFilter(id);
+                      setMore(null);
+                    }}>
                     <Icon name={icon} />
                     <span>{label}</span>
                     <span className="library-filter-count">{data.torrents.filter(t =>
@@ -336,17 +382,51 @@ function App() {
               <div className="shelf-toolbar">
                 <Button icon="add" onClick={() => setModal("add")}>Add torrent…</Button>
                 <div className="shelf-actions">
+                  <Button
+                    icon="checklist"
+                    aria-label="Select torrents"
+                    aria-pressed={selection !== null}
+                    disabled={!visible.length && !selection}
+                    onClick={() => {
+                      setMore(null);
+                      setExpanded(null);
+                      setSelection(selection ? null : new Set());
+                    }}
+                  >
+                    Select
+                  </Button>
                   <label className="shelf-search">
                     <Icon name="search" />
                     <input
                       aria-label="Search library"
                       placeholder="Search library"
                       value={query}
-                      onChange={(e) => setQuery(e.target.value)}
+                      onChange={(e) => {
+                        setQuery(e.target.value);
+                        clearSelection();
+                      }}
                     />
                   </label>
                 </div>
               </div>
+              {selection && (
+                <div className="shelf-selection" role="group" aria-label="Selected torrents">
+                  <span role="status">{selectedTorrents.length} selected</span>
+                  <Button
+                    disabled={!visible.length}
+                    onClick={() => setSelection(new Set(allVisibleSelected ? [] : visible.map((t) => t.id)))}
+                  >
+                    {allVisibleSelected ? "Deselect all shown" : "Select all shown"}
+                  </Button>
+                  <Button
+                    className="shelf-remove-selected"
+                    disabled={!selectedTorrents.length || !!busy}
+                    onClick={() => requestRemoval(selectedTorrents)}
+                  >
+                    Remove selected…
+                  </Button>
+                </div>
+              )}
               <div className="library-scroll">
                 {!data.tools.vlc && <VlcRecommendation report={report} />}
                 {!data.downloadPathExists && (
@@ -368,30 +448,47 @@ function App() {
                           )
                         : 0,
                       selected = expanded === t.id,
+                      checked = selection?.has(t.id) ?? false,
                       transferLabel = `${st === "paused" ? "Resume" : "Pause"} ${t.stats?.finished ? "seeding" : "downloading"}`;
+                    const cover = posters[t.info_hash] ? (
+                      <img src={posters[t.info_hash]} alt="" />
+                    ) : (
+                      <Icon name={t.files?.some((f) => isVideo(f.name)) ? "movie" : "folder"} />
+                    );
                     return (
                       <article
                         key={t.info_hash}
-                        className={"torrent " + (selected ? "selected" : "")}
+                        className={"torrent " + (selected || checked ? "selected" : "")}
                       >
-                        <button
-                          className="torrent-cover"
-                          aria-label={"Show files for " + t.name}
-                          aria-expanded={selected}
-                          onClick={() => setExpanded(selected ? null : t.id)}
-                        >
-                          {posters[t.info_hash] ? (
-                            <img src={posters[t.info_hash]} alt="" />
-                          ) : (
-                            <Icon
-                              name={
-                                t.files?.some((f) => isVideo(f.name))
-                                  ? "movie"
-                                  : "folder"
-                              }
+                        {selection ? (
+                          <label className="torrent-cover torrent-select-cover">
+                            {cover}
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${t.name || "torrent"}`}
+                              checked={checked}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setSelection((current) => {
+                                  if (!current) return current;
+                                  const next = new Set(current);
+                                  if (checked) next.add(t.id);
+                                  else next.delete(t.id);
+                                  return next;
+                                });
+                              }}
                             />
-                          )}
-                        </button>
+                          </label>
+                        ) : (
+                          <button
+                            className="torrent-cover"
+                            aria-label={"Show files for " + t.name}
+                            aria-expanded={selected}
+                            onClick={() => setExpanded(selected ? null : t.id)}
+                          >
+                            {cover}
+                          </button>
+                        )}
                         <div className="torrent-body">
                           <h2 className="name">
                             <FullName name={t.name || "Getting torrent metadata…"} />
@@ -529,11 +626,7 @@ function App() {
                                   </button>
                                   <button
                                     className="danger"
-                                    onClick={() => {
-                                      setMore(null);
-                                      setDeleteData(false);
-                                      setRemove(t);
-                                    }}
+                                    onClick={() => requestRemoval([t])}
                                   >
                                     Remove…
                                   </button>
@@ -629,6 +722,7 @@ function App() {
                     {data.torrents.length ? (
                       <Button
                         onClick={() => {
+                          clearSelection();
                           setFilter("all");
                           setQuery("");
                         }}
@@ -725,33 +819,38 @@ function App() {
         </Dialog>
       )}
       {remove && (
-        <Dialog title="Remove torrent" close={() => setRemove(null)}>
-          <p>
-            Remove <strong>{remove.name}</strong> from your library?
-          </p>
+        <Dialog
+          title={remove.length === 1 ? "Remove torrent" : `Remove ${remove.length} torrents`}
+          close={() => setRemove(null)}
+        >
+          {remove.length === 1 ? (
+            <p>Remove <strong>{remove[0].name}</strong> from your library?</p>
+          ) : (
+            <>
+              <p>Remove these torrents from your library?</p>
+              <ul className="remove-torrent-list">
+                {remove.map((t) => <li key={t.id}>{t.name}</li>)}
+              </ul>
+            </>
+          )}
           <label className="check-row">
             <input
               type="checkbox"
               checked={deleteData}
-              disabled={remove.stats?.metadata_missing}
+              disabled={!canDeleteData}
               onChange={(e) => setDeleteData(e.target.checked)}
             />
             Also permanently delete downloaded data
           </label>
+          {!canDeleteData && remove.length > 1 && (
+            <p className="muted">Deleting downloaded data requires metadata for every selected torrent.</p>
+          )}
           <div className="dialog-actions">
             <Button onClick={() => setRemove(null)}>Cancel</Button>
             <Button
               className={deleteData ? "danger" : "shelf-primary"}
-              onClick={() => {
-                const id = remove.id;
-                setRemove(null);
-                void work("Removing torrent…", () =>
-                  invoke("torrent_action", {
-                    id,
-                    action: deleteData ? "delete" : "remove",
-                  }),
-                );
-              }}
+              disabled={!!busy}
+              onClick={() => void confirmRemoval(remove, deleteData && canDeleteData)}
             >
               {deleteData ? "Delete data and remove" : "Remove from library"}
             </Button>

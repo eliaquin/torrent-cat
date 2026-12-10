@@ -868,6 +868,13 @@ a {
 .dialog p {
   line-height: 1.6;
 }
+.remove-torrent-list {
+  max-height: 11rem;
+  overflow: auto;
+  padding-inline-start: 1.4rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 .dialog .shelf-button {
   color: #222;
   border-color: #aaa;
@@ -1569,6 +1576,26 @@ input[type="range"] {
 .media-shelf .shelf-button:hover:not(:disabled) { background: #4a4f56; }
 .media-shelf .shelf-button:active:not(:disabled) { background: #31363c; }
 .media-shelf .shelf-button .icon { font-size: 16px; }
+.shelf-actions .shelf-button[aria-pressed="true"] {
+  color: var(--shelf-accent);
+  border-color: var(--shelf-accent);
+}
+.shelf-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--shelf-border);
+  background: var(--shelf-surface);
+}
+.shelf-selection > span {
+  margin-inline-end: auto;
+  color: var(--shelf-muted);
+  font-variant-numeric: tabular-nums;
+}
+.shelf-selection .shelf-remove-selected:not(:disabled) { color: #ffb3aa; }
 .library-workspace .shelf-search {
   width: 210px;
   height: 27px;
@@ -1584,6 +1611,17 @@ input[type="range"] {
 .media-shelf .torrent { border-radius: 7px; border-color: #ffffff12; background: #25282e; }
 .media-shelf .torrent.selected { border-color: #71d5e680; }
 .media-shelf .torrent-cover { height: auto; aspect-ratio: 16 / 7; border-radius: 6px 6px 0 0; }
+.torrent-select-cover { cursor: pointer; }
+.torrent-select-cover input {
+  position: absolute;
+  inset: 9px 9px auto auto;
+  z-index: 1;
+  inline-size: 20px;
+  block-size: 20px;
+  margin: 0;
+  accent-color: var(--shelf-accent);
+  cursor: pointer;
+}
 .media-shelf .torrent-body { padding: 10px 12px 12px; }
 .media-shelf .torrent .name { font-size: 13px; margin-bottom: 6px; }
 .media-shelf .torrent-status { font-size: 11px; gap: 5px 8px; }
