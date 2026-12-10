@@ -33,3 +33,8 @@ Test fixtures and profiles are local, ignored files and are not included in the 
 - Browser checks covered partial, complete, empty and unavailable download maps, unknown duration, click/drag seeking, and Home/End/arrow keys.
 - The installed macOS release was checked with native VLC in windowed and fullscreen playback, including seeking and accessible time/download descriptions.
 - TypeScript/Vite build, 16 player tests and the signed release bundle pass.
+
+## Seeking past missing pieces — 2026-12-10
+
+- With embedded VLC and a partially downloaded file, seek to a missing segment and then back to a playable segment while the first read is still pending. VLC should resume at the latest position, and the old torrent reader should close while its piece is still missing.
+- Repeat while paused and with a different playback speed, audio track, or subtitle selected. A recovered input should keep those settings, including external subtitle files.

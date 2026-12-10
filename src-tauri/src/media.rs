@@ -8,7 +8,16 @@ use axum::{
     routing::get,
 };
 use librqbit::{Api, api::TorrentIdOrHash};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    future::poll_fn,
+    path::PathBuf,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt},
     sync::Mutex,
@@ -22,10 +31,54 @@ pub enum Source {
     // registering a streaming reader would change download priorities.
     Preview { id: usize, path: PathBuf, length: u64, ranges: Vec<[u64; 2]> },
 }
+
+#[derive(Clone, Default)]
+pub struct PieceWait(Arc<AtomicUsize>);
+
+impl PieceWait {
+    pub fn is_waiting(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != 0
+    }
+
+    async fn read(
+        &self,
+        reader: &mut (impl AsyncRead + Unpin + ?Sized),
+        buf: &mut [u8],
+    ) -> std::io::Result<usize> {
+        let mut read = pin!(reader.read(buf));
+        let mut waiting = None;
+        poll_fn(|cx| {
+            let result = read.as_mut().poll(cx);
+            if result.is_pending() {
+                waiting.get_or_insert_with(|| {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    WaitingRead(&self.0)
+                });
+            }
+            result
+        })
+        .await
+    }
+}
+
+struct WaitingRead<'a>(&'a AtomicUsize);
+
+impl Drop for WaitingRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct Grant {
+    source: Source,
+    piece_wait: PieceWait,
+}
+
 #[derive(Clone)]
 pub struct Media {
     pub port: u16,
-    grants: Arc<Mutex<HashMap<String, Source>>>,
+    grants: Arc<Mutex<HashMap<String, Grant>>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
@@ -33,7 +86,7 @@ pub struct Media {
 struct Server {
     api: Api,
     port: u16,
-    grants: Arc<Mutex<HashMap<String, Source>>>,
+    grants: Arc<Mutex<HashMap<String, Grant>>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
 impl Media {
@@ -95,7 +148,10 @@ impl Media {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let mut grants = self.grants.lock().await;
         if !*self.shutdown.borrow() {
-            grants.insert(token.clone(), source);
+            grants.insert(token.clone(), Grant {
+                source,
+                piece_wait: PieceWait::default(),
+            });
         }
         format!("http://127.0.0.1:{}/media/{token}", self.port)
     }
@@ -111,14 +167,15 @@ impl Media {
         self.grants
             .lock()
             .await
-            .retain(|_, s| !matches!(s,Source::Torrent(t,_) | Source::Preview { id: t, .. } if *t==id));
+            .retain(|_, grant| !matches!(grant.source, Source::Torrent(t, _) | Source::Preview { id: t, .. } if t == id));
     }
     pub async fn authorized(&self, url: &str) -> bool {
-        let prefix = format!("http://127.0.0.1:{}/media/", self.port);
-        match url.strip_prefix(&prefix) {
-            Some(t) => self.grants.lock().await.contains_key(t),
-            None => false,
-        }
+        self.piece_wait(url).await.is_some()
+    }
+
+    pub async fn piece_wait(&self, url: &str) -> Option<PieceWait> {
+        let token = url.strip_prefix(&format!("http://127.0.0.1:{}/media/", self.port))?;
+        self.grants.lock().await.get(token).map(|grant| grant.piece_wait.clone())
     }
 }
 type HttpError = (StatusCode, String);
@@ -145,7 +202,7 @@ async fn serve(
     }) {
         return Err((StatusCode::FORBIDDEN, "Invalid origin".into()));
     }
-    let source = server
+    let Grant { source, piece_wait } = server
         .grants
         .lock()
         .await
@@ -209,6 +266,7 @@ async fn serve(
     if verified.as_ref().is_some_and(|ranges| verified_read_length(ranges, start, 1) == 0) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "Preview bytes unavailable".into()));
     }
+    let torrent_source = matches!(source, Source::Torrent(..));
     let reader: Box<dyn AsyncRead + Unpin + Send> = match source {
         Source::Torrent(id, index) => {
             let mut r = server
@@ -245,7 +303,14 @@ async fn serve(
             let mut buf = vec![0u8; count];
             let n = tokio::select! {
                 _ = shutdown.wait_for(|stop| *stop) => break,
-                result = reader.read(&mut buf) => result,
+                result = async {
+                    // A torrent FileStream returns Pending while its next piece is missing.
+                    if torrent_source {
+                        piece_wait.read(&mut *reader, &mut buf).await
+                    } else {
+                        reader.read(&mut buf).await
+                    }
+                } => result,
             }?;
             if n == 0 { break; }
             offset += n as u64;
@@ -368,6 +433,56 @@ mod tests {
             .ok();
         session.stop().await;
     }
+    #[tokio::test]
+    async fn a_missing_torrent_range_signals_vlc_until_its_reader_is_abandoned() {
+        use std::time::Duration;
+        use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let downloads = temp.path().join("downloads");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&downloads).unwrap();
+        let path = source.join("video.mp4");
+        let piece = 16_384;
+        std::fs::write(&path, vec![42; 2 * piece]).unwrap();
+        let torrent = lava_torrent::torrent::v1::TorrentBuilder::new(&path, piece as i64)
+            .build().unwrap();
+        let mut metadata = Vec::new();
+        torrent.write_into(&mut metadata).unwrap();
+        std::fs::write(downloads.join("video.mp4"), [vec![42; piece], vec![0; piece]].concat()).unwrap();
+
+        let session = Session::new_with_opts(downloads, SessionOptions {
+            dht: None, disable_trackers: true, disable_local_service_discovery: true,
+            ..Default::default()
+        }).await.unwrap();
+        let torrent = session.add_torrent(AddTorrent::TorrentFileBytes(metadata.into()), Some(AddTorrentOptions {
+            paused: true, overwrite: true, ..Default::default()
+        })).await.unwrap().into_handle().unwrap();
+        torrent.wait_until_initialized().await.unwrap();
+        let media = Media::start(Api::new(session.clone(), None)).await.unwrap();
+        let url = media.grant(Source::Torrent(torrent.id(), 0)).await;
+        let waiting = media.piece_wait(&url).await.unwrap();
+        assert!(!waiting.is_waiting());
+
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let pending = client.get(&url).header("Range", format!("bytes={piece}-")).send().await.unwrap();
+        assert_eq!(pending.status(), 206);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !waiting.is_waiting() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.expect("missing range should signal the playback session");
+
+        let available = client.get(&url).header("Range", "bytes=0-3").send().await.unwrap();
+        assert_eq!(&available.bytes().await.unwrap()[..], &[42; 4]);
+        assert!(waiting.is_waiting());
+        drop(pending);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while waiting.is_waiting() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.expect("abandoning an old range should clear its wait");
+        media.shutdown().await;
+        session.stop().await;
+    }
+
     #[tokio::test]
     async fn preview_reads_verified_islands_and_refuses_holes() {
         let temp = tempfile::tempdir().unwrap();

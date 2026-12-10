@@ -85,6 +85,24 @@ struct Player {
     instance: usize,
     player: usize,
     view: usize,
+    location: CString,
+    waiting_for_piece: Box<dyn Fn() -> bool + Send>,
+    paused: bool,
+    rate: f32,
+    subtitle_files: Vec<CString>,
+    restart: Option<Restart>,
+}
+
+struct Restart {
+    position: i64,
+    duration: i64,
+    tracks: Option<SelectedTracks>,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedTracks {
+    audio: i32,
+    subtitle: i32,
 }
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct Rect {
@@ -111,7 +129,13 @@ unsafe fn frame(host: *mut AnyObject, r: Rect) -> NSRect {
         )
     }
 }
-pub fn open(host: usize, url: String, r: Rect, position: f64) -> Result<Value> {
+pub fn open(
+    host: usize,
+    url: String,
+    r: Rect,
+    position: f64,
+    waiting_for_piece: impl Fn() -> bool + Send + 'static,
+) -> Result<Value> {
     if !position.is_finite()
         || position < 0.0
         || ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
@@ -168,6 +192,12 @@ pub fn open(host: usize, url: String, r: Rect, position: f64) -> Result<Value> {
             instance: instance as usize,
             player: 0,
             view: 0,
+            location: loc,
+            waiting_for_piece: Box::new(waiting_for_piece),
+            paused: false,
+            rate: 1.0,
+            subtitle_files: Vec::new(),
+            restart: None,
         };
         let player = call!(
             state,
@@ -179,26 +209,6 @@ pub fn open(host: usize, url: String, r: Rect, position: f64) -> Result<Value> {
             bail!("VLC could not create a player");
         }
         state.player = player as usize;
-        let media = call!(
-            state,
-            "libvlc_media_new_location",
-            unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
-            instance,
-            loc.as_ptr()
-        );
-        if media.is_null() {
-            bail!("VLC could not open this stream");
-        }
-        if position > 0.0 {
-            let option = CString::new(format!(":start-time={position}"))?;
-            call!(
-                state,
-                "libvlc_media_add_option",
-                unsafe extern "C" fn(*mut c_void, *const c_char),
-                media,
-                option.as_ptr()
-            );
-        }
         let host = host as *mut AnyObject;
         let view: *mut AnyObject = msg_send![class!(NSView), alloc];
         let view: *mut AnyObject = msg_send![view,initWithFrame:frame(host,r)];
@@ -232,32 +242,115 @@ pub fn open(host: usize, url: String, r: Rect, position: f64) -> Result<Value> {
             player,
             0
         );
-        call!(
-            state,
-            "libvlc_media_player_set_media",
-            unsafe extern "C" fn(*mut c_void, *mut c_void),
-            player,
-            media
-        );
-        call!(
-            state,
-            "libvlc_media_release",
-            unsafe extern "C" fn(*mut c_void),
-            media
-        );
-        let result = call!(
-            state,
-            "libvlc_media_player_play",
-            unsafe extern "C" fn(*mut c_void) -> i32,
-            player
-        );
+        state.play_input(position, None)?;
         *PLAYER.lock().unwrap() = Some(state);
-        if result != 0 {
-            close()?;
-            bail!("VLC could not start playback");
-        }
     }
     Ok(json!({"started":true}))
+}
+
+impl Player {
+    fn play_input(&self, position: f64, restart_tracks: Option<SelectedTracks>) -> Result<()> {
+        let player = self.player as *mut c_void;
+        unsafe {
+            let add_option: libloading::Symbol<unsafe extern "C" fn(*mut c_void, *const c_char)> =
+                self.lib.get(b"libvlc_media_add_option\0")?;
+            let add_slave: libloading::Symbol<unsafe extern "C" fn(*mut c_void, u32, u32, *const c_char) -> i32> =
+                self.lib.get(b"libvlc_media_slaves_add\0")?;
+            let set_media: libloading::Symbol<unsafe extern "C" fn(*mut c_void, *mut c_void)> =
+                self.lib.get(b"libvlc_media_player_set_media\0")?;
+            let release: libloading::Symbol<unsafe extern "C" fn(*mut c_void)> =
+                self.lib.get(b"libvlc_media_release\0")?;
+            let stop: libloading::Symbol<unsafe extern "C" fn(*mut c_void)> =
+                self.lib.get(b"libvlc_media_player_stop\0")?;
+            let media = call!(self, "libvlc_media_new_location",
+                unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+                self.instance as _, self.location.as_ptr());
+            if media.is_null() {
+                bail!("VLC could not open this stream");
+            }
+            if position > 0.0 {
+                let option = CString::new(format!(":start-time={position}")).unwrap();
+                add_option(media, option.as_ptr());
+            }
+            if let Some(tracks) = restart_tracks {
+                for (key, value) in [("audio-track-id", tracks.audio), ("sub-track-id", tracks.subtitle)] {
+                    if value >= 0 {
+                        let option = CString::new(format!(":{key}={value}")).unwrap();
+                        add_option(media, option.as_ptr());
+                    }
+                }
+                let rate = CString::new(format!(":rate={}", self.rate)).unwrap();
+                add_option(media, rate.as_ptr());
+                if self.paused {
+                    add_option(media, c":start-paused".as_ptr());
+                }
+                for url in &self.subtitle_files {
+                    if add_slave(media, 0, 4, url.as_ptr()) != 0 {
+                        release(media);
+                        bail!("VLC could not restore subtitles");
+                    }
+                }
+                stop(player);
+            }
+            set_media(player, media);
+            release(media);
+            let result = call!(self, "libvlc_media_player_play", unsafe extern "C" fn(*mut c_void) -> i32, player);
+            if result != 0 {
+                bail!("VLC could not start playback");
+            }
+        }
+        Ok(())
+    }
+
+    fn track(&self, subtitle: bool) -> Result<i32> {
+        let p = self.player as *mut c_void;
+        unsafe {
+            Ok(if subtitle {
+                call!(self, "libvlc_video_get_spu", unsafe extern "C" fn(*mut c_void) -> i32, p)
+            } else {
+                call!(self, "libvlc_audio_get_track", unsafe extern "C" fn(*mut c_void) -> i32, p)
+            })
+        }
+    }
+
+    fn select_track(&self, subtitle: bool, id: i32) -> Result<i32> {
+        let p = self.player as *mut c_void;
+        unsafe {
+            Ok(if subtitle {
+                call!(self, "libvlc_video_set_spu", unsafe extern "C" fn(*mut c_void, i32) -> i32, p, id)
+            } else {
+                call!(self, "libvlc_audio_set_track", unsafe extern "C" fn(*mut c_void, i32) -> i32, p, id)
+            })
+        }
+    }
+
+    fn seek(&mut self, position: f64) -> Result<()> {
+        let p = self.player as *mut c_void;
+        let time = (position * 1000.0) as i64;
+        if (self.waiting_for_piece)() || self.restart.is_some() {
+            // VLC's demuxer can stay blocked in the previous HTTP read even
+            // after set_time updates its clock. Stopping the input also drops
+            // that reader and its piece priority.
+            let tracks = match self.restart.as_ref().and_then(|old| old.tracks) {
+                Some(tracks) => tracks,
+                None => SelectedTracks {
+                    audio: self.track(false)?,
+                    subtitle: self.track(true)?,
+                },
+            };
+            let duration = match &self.restart {
+                Some(old) => old.duration,
+                None => unsafe {
+                    call!(self, "libvlc_media_player_get_length", unsafe extern "C" fn(*mut c_void) -> i64, p)
+                },
+            };
+            self.play_input(position, Some(tracks))?;
+            self.restart = Some(Restart { position: time, duration, tracks: Some(tracks) });
+        } else {
+            unsafe { call!(self, "libvlc_media_player_set_time", unsafe extern "C" fn(*mut c_void, i64), p, time) };
+        }
+        Ok(())
+    }
 }
 impl Drop for Player {
     fn drop(&mut self) {
@@ -298,12 +391,13 @@ pub fn resize(host: usize, r: Rect) -> Result<Value> {
     Ok(json!({}))
 }
 pub fn action(action: &str, value: f64) -> Result<Value> {
-    let guard = PLAYER.lock().unwrap();
-    let s = guard.as_ref().context("Native player is not open")?;
+    let mut guard = PLAYER.lock().unwrap();
+    let s = guard.as_mut().context("Native player is not open")?;
     let p = s.player as *mut c_void;
     unsafe {
         match action {
             "replay" => {
+                s.paused = false;
                 call!(
                     s,
                     "libvlc_media_player_play",
@@ -319,6 +413,7 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
                 );
             }
             "pause" => {
+                s.paused = value != 0.0;
                 call!(
                     s,
                     "libvlc_media_player_set_pause",
@@ -327,15 +422,7 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
                     value as i32
                 );
             }
-            "seek" => {
-                call!(
-                    s,
-                    "libvlc_media_player_set_time",
-                    unsafe extern "C" fn(*mut c_void, i64),
-                    p,
-                    (value * 1000.0) as i64
-                );
-            }
+            "seek" => s.seek(value)?,
             "volume" => {
                 call!(
                     s,
@@ -346,61 +433,73 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
                 );
             }
             "rate" => {
-                call!(
+                if call!(
                     s,
                     "libvlc_media_player_set_rate",
                     unsafe extern "C" fn(*mut c_void, f32) -> i32,
                     p,
                     value as f32
-                );
+                ) == 0 {
+                    s.rate = value as f32;
+                }
             }
-            "audio" => {
-                call!(
-                    s,
-                    "libvlc_audio_set_track",
-                    unsafe extern "C" fn(*mut c_void, i32) -> i32,
-                    p,
-                    value as i32
-                );
-            }
-            "subtitle" => {
-                call!(
-                    s,
-                    "libvlc_video_set_spu",
-                    unsafe extern "C" fn(*mut c_void, i32) -> i32,
-                    p,
-                    value as i32
-                );
+            "audio" | "subtitle" => {
+                let subtitle = action == "subtitle";
+                let id = value as i32;
+                s.select_track(subtitle, id)?;
+                if let Some(tracks) = s.restart.as_mut().and_then(|restart| restart.tracks.as_mut()) {
+                    if subtitle {
+                        tracks.subtitle = id;
+                    } else {
+                        tracks.audio = id;
+                    }
+                }
             }
             "status" => {}
             _ => bail!("Unknown player action"),
         };
-        let time = call!(
+        let mut time = call!(
             s,
             "libvlc_media_player_get_time",
             unsafe extern "C" fn(*mut c_void) -> i64,
             p
         );
-        let length = call!(
+        let mut length = call!(
             s,
             "libvlc_media_player_get_length",
             unsafe extern "C" fn(*mut c_void) -> i64,
             p
         );
-        let state = call!(
+        let mut state = call!(
             s,
             "libvlc_media_player_get_state",
             unsafe extern "C" fn(*mut c_void) -> i32,
             p
         );
-        let audio_track = call!(
-            s, "libvlc_audio_get_track",
-            unsafe extern "C" fn(*mut c_void) -> i32, p
-        );
-        let subtitle_track = call!(
-            s, "libvlc_video_get_spu",
-            unsafe extern "C" fn(*mut c_void) -> i32, p
-        );
+        if let Some(mut restart) = s.restart.take() {
+            if matches!(state, 3 | 4) && time >= 0 && length > 0 {
+                if let Some(tracks) = restart.tracks.take() {
+                    for (subtitle, id) in [(false, tracks.audio), (true, tracks.subtitle)] {
+                        if s.track(subtitle)? != id {
+                            s.select_track(subtitle, id)?;
+                        }
+                    }
+                }
+                // With start-paused VLC can decode the new frame while its
+                // clock remains at zero until playback resumes.
+                if time == 0 && restart.position > 0 {
+                    time = restart.position;
+                    s.restart = Some(restart);
+                }
+            } else if !matches!(state, 5..=7) {
+                time = restart.position;
+                length = length.max(restart.duration);
+                if s.paused { state = 4; }
+                s.restart = Some(restart);
+            }
+        }
+        let audio_track = s.track(false)?;
+        let subtitle_track = s.track(true)?;
         let (mut width, mut height) = (0u32, 0u32);
         let _ = call!(s, "libvlc_video_get_size",
             unsafe extern "C" fn(*mut c_void, u32, *mut u32, *mut u32) -> i32,
@@ -453,8 +552,8 @@ unsafe fn tracks(s: &Player, subtitles: bool) -> Result<Value> {
 }
 
 pub fn subtitle(url: String) -> Result<Value> {
-    let guard = PLAYER.lock().unwrap();
-    let s = guard.as_ref().context("Native player is not open")?;
+    let mut guard = PLAYER.lock().unwrap();
+    let s = guard.as_mut().context("Native player is not open")?;
     let url = CString::new(url)?;
     unsafe {
         let result = call!(
@@ -469,6 +568,9 @@ pub fn subtitle(url: String) -> Result<Value> {
         if result != 0 {
             bail!("VLC could not load subtitles");
         }
+    }
+    if !s.subtitle_files.contains(&url) {
+        s.subtitle_files.push(url);
     }
     Ok(json!({}))
 }

@@ -279,10 +279,11 @@ async fn native_open(
     rect: native::Rect,
     position: f64,
 ) -> Cmd<Value> {
-    if !s.core.media.authorized(&url).await {
-        return Err("Media session expired".into());
-    }
-    on_main(window, move |host| native::open(host, url, rect, position)).await
+    let piece_wait = s.core.media.piece_wait(&url).await.ok_or("Media session expired")?;
+    on_main(window, move |host| {
+        native::open(host, url, rect, position, move || piece_wait.is_waiting())
+    })
+    .await
 }
 #[tauri::command]
 async fn native_subtitle(
