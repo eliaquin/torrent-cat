@@ -517,7 +517,7 @@ fn main() {
                 api.prevent_exit();
                 let h = app.clone();
                 let c = app.state::<AppState>().core.clone();
-                let _ = native::close();
+                native::shutdown();
                 tauri::async_runtime::spawn(async move {
                     // Release before transfer shutdown, which can take time.
                     // Mark closed under the same lock used by stream_file.

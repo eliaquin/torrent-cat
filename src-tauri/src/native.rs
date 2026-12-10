@@ -1,5 +1,5 @@
-//! The libVLC instance and Cocoa surface are owned together. All calls are serialized
-//! on the main thread; the libraries stay loaded until the player has been released.
+//! VLC and Cocoa operations run on the main thread. The VLC instance lives until
+//! app shutdown, and each video owns its player and Cocoa surface.
 use anyhow::{Context, Result, bail};
 use libloading::Library;
 use objc2::runtime::AnyObject;
@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+static VLC: Mutex<Vlc> = Mutex::new(Vlc::Uninitialized);
 static PLAYER: Mutex<Option<Player>> = Mutex::new(None);
 static WINDOW_FIT: Mutex<Option<WindowConstraints>> = Mutex::new(None);
 
@@ -79,10 +81,20 @@ pub fn fit_window(host: usize, width: f64, height: f64) -> Result<Value> {
     }
     Ok(json!({}))
 }
-struct Player {
-    _core: Library,
+enum Vlc {
+    Uninitialized,
+    Ready(Arc<VlcInstance>),
+    ShuttingDown,
+}
+
+struct VlcInstance {
     lib: Library,
+    _core: Library,
     instance: usize,
+}
+
+struct Player {
+    vlc: Arc<VlcInstance>,
     player: usize,
     view: usize,
     location: CString,
@@ -91,6 +103,101 @@ struct Player {
     rate: f32,
     subtitle_files: Vec<CString>,
     restart: Option<Restart>,
+    video_recovery: VideoRecovery,
+}
+
+const RECOVERY_WINDOW: Duration = Duration::from_secs(8);
+const VIDEO_STALL: Duration = Duration::from_millis(850);
+
+#[derive(Default)]
+struct VideoRecovery {
+    armed_until: Option<Instant>,
+    baseline: Option<(Instant, PlaybackProgress)>,
+    last_audio: Option<i32>,
+    cooldown_until: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct PlaybackProgress {
+    time: i64,
+    decoded_video: i32,
+    displayed_pictures: i32,
+    played_audio: i32,
+}
+
+impl VideoRecovery {
+    fn clear(&mut self) {
+        self.armed_until = None;
+        self.baseline = None;
+        self.last_audio = None;
+    }
+
+    fn should_sample(&mut self, now: Instant, waiting: bool, playing: bool) -> bool {
+        if self.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if waiting {
+            self.armed_until = Some(now + RECOVERY_WINDOW);
+        }
+        let armed = self.armed_until.is_some_and(|until| now < until);
+        if waiting || !playing || !armed {
+            self.baseline = None;
+            return false;
+        }
+        true
+    }
+
+    fn observe(&mut self, now: Instant, progress: PlaybackProgress) -> bool {
+        let audio_advancing = self.last_audio.replace(progress.played_audio)
+            .is_some_and(|previous| progress.played_audio > previous);
+        let Some((since, baseline)) = self.baseline else {
+            self.baseline = Some((now, progress));
+            return false;
+        };
+        if progress.displayed_pictures != baseline.displayed_pictures
+            || progress.time < baseline.time
+            || progress.decoded_video < baseline.decoded_video
+            || progress.played_audio < baseline.played_audio
+        {
+            self.baseline = Some((now, progress));
+            return false;
+        }
+        // Rebuffering can leave VLC decoding video and playing audio without
+        // presenting new pictures. Check both so a normal wait or a still
+        // frame does not cause a seek.
+        if baseline.displayed_pictures > 0
+            && progress.time > baseline.time
+            && progress.decoded_video > baseline.decoded_video
+            && audio_advancing
+            && now.duration_since(since) >= VIDEO_STALL
+        {
+            self.clear();
+            self.cooldown_until = Some(now + RECOVERY_WINDOW);
+            return true;
+        }
+        false
+    }
+}
+
+// ABI of libvlc_media_stats_t in LibVLC 3.
+#[repr(C)]
+#[derive(Default)]
+struct VlcMediaStats {
+    _read_bytes: i32,
+    _input_bitrate: f32,
+    _demux_read_bytes: i32,
+    _demux_bitrate: f32,
+    _demux_corrupted: i32,
+    _demux_discontinuity: i32,
+    decoded_video: i32,
+    _decoded_audio: i32,
+    displayed_pictures: i32,
+    _lost_pictures: i32,
+    played_audio: i32,
+    _lost_audio: i32,
+    _sent_packets: i32,
+    _sent_bytes: i32,
+    _send_bitrate: f32,
 }
 
 struct Restart {
@@ -111,7 +218,7 @@ pub struct Rect {
     pub width: f64,
     pub height: f64,
 }
-macro_rules! call {($s:expr,$name:literal,$ty:ty $(,$arg:expr)*)=>{{let f:libloading::Symbol<$ty>=$s.lib.get(concat!($name,"\0").as_bytes())?;f($($arg),*)}};}
+macro_rules! call {($s:expr,$name:literal,$ty:ty $(,$arg:expr)*)=>{{let f:libloading::Symbol<$ty>=$s.vlc.lib.get(concat!($name,"\0").as_bytes())?;f($($arg),*)}};}
 unsafe fn frame(host: *mut AnyObject, r: Rect) -> NSRect {
     unsafe {
         let bounds: NSRect = msg_send![host, bounds];
@@ -129,6 +236,78 @@ unsafe fn frame(host: *mut AnyObject, r: Rect) -> NSRect {
         )
     }
 }
+impl VlcInstance {
+    fn get() -> Result<Arc<Self>> {
+        let mut vlc = VLC.lock().unwrap();
+        match &*vlc {
+            Vlc::Ready(instance) => Ok(Arc::clone(instance)),
+            Vlc::ShuttingDown => bail!("Native playback is shutting down"),
+            Vlc::Uninitialized => {
+                let instance = Arc::new(Self::load()?);
+                *vlc = Vlc::Ready(Arc::clone(&instance));
+                Ok(instance)
+            }
+        }
+    }
+
+    fn load() -> Result<Self> {
+        unsafe {
+            let root = "/Applications/VLC.app/Contents/MacOS";
+            let core: Library = libloading::os::unix::Library::open(
+                Some(format!("{root}/lib/libvlccore.dylib")),
+                libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL,
+            )?
+            .into();
+            let lib = Library::new(format!("{root}/lib/libvlc.dylib"))
+                .context("Install VLC 3 matching this Mac's architecture")?;
+            let version: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> =
+                lib.get(b"libvlc_get_version\0")?;
+            if !CStr::from_ptr(version())
+                .to_string_lossy()
+                .starts_with("3.")
+            {
+                bail!("Native playback requires VLC 3");
+            }
+            let options = [
+                "--no-video-title-show",
+                "--no-osd",
+                "--no-snapshot-preview",
+                "--no-video-on-top",
+                "--vout=macosx",
+                "--aout=auhal",
+            ]
+            .map(|s| CString::new(s).unwrap());
+            let ptrs: Vec<_> = options.iter().map(|s| s.as_ptr()).collect();
+            let new: libloading::Symbol<
+                unsafe extern "C" fn(i32, *const *const c_char) -> *mut c_void,
+            > = lib.get(b"libvlc_new\0")?;
+            let instance = new(ptrs.len() as i32, ptrs.as_ptr());
+            if instance.is_null() {
+                let error: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> =
+                    lib.get(b"libvlc_errmsg\0")?;
+                let error = error();
+                let detail = if error.is_null() {
+                    "No codec plugins were found".into()
+                } else {
+                    CStr::from_ptr(error).to_string_lossy()
+                };
+                bail!("VLC initialization failed: {detail}");
+            }
+            Ok(Self { lib, _core: core, instance: instance as usize })
+        }
+    }
+}
+
+impl Drop for VlcInstance {
+    fn drop(&mut self) {
+        unsafe {
+            if let Ok(release) = self.lib.get::<unsafe extern "C" fn(*mut c_void)>(b"libvlc_release\0") {
+                release(self.instance as _);
+            }
+        }
+    }
+}
+
 pub fn open(
     host: usize,
     url: String,
@@ -143,53 +322,11 @@ pub fn open(
         bail!("Invalid playback position or video dimensions");
     }
     let loc = CString::new(url)?;
+    let vlc = VlcInstance::get()?;
     close()?;
     unsafe {
-        let root = "/Applications/VLC.app/Contents/MacOS";
-        let core: Library = libloading::os::unix::Library::open(
-            Some(format!("{root}/lib/libvlccore.dylib")),
-            libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL,
-        )?
-        .into();
-        let lib = Library::new(format!("{root}/lib/libvlc.dylib"))
-            .context("Install VLC 3 matching this Mac's architecture")?;
-        let version: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> =
-            lib.get(b"libvlc_get_version\0")?;
-        if !CStr::from_ptr(version())
-            .to_string_lossy()
-            .starts_with("3.")
-        {
-            bail!("Native playback requires VLC 3");
-        }
-        let options = [
-            "--no-video-title-show",
-            "--no-osd",
-            "--no-snapshot-preview",
-            "--no-video-on-top",
-            "--vout=macosx",
-            "--aout=auhal",
-        ]
-        .map(|s| CString::new(s).unwrap());
-        let ptrs: Vec<_> = options.iter().map(|s| s.as_ptr()).collect();
-        let new: libloading::Symbol<
-            unsafe extern "C" fn(i32, *const *const c_char) -> *mut c_void,
-        > = lib.get(b"libvlc_new\0")?;
-        let instance = new(ptrs.len() as i32, ptrs.as_ptr());
-        if instance.is_null() {
-            let error: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> =
-                lib.get(b"libvlc_errmsg\0")?;
-            let error = error();
-            let detail = if error.is_null() {
-                "No codec plugins were found".into()
-            } else {
-                CStr::from_ptr(error).to_string_lossy()
-            };
-            bail!("VLC initialization failed: {detail}");
-        }
         let mut state = Player {
-            _core: core,
-            lib,
-            instance: instance as usize,
+            vlc,
             player: 0,
             view: 0,
             location: loc,
@@ -198,12 +335,13 @@ pub fn open(
             rate: 1.0,
             subtitle_files: Vec::new(),
             restart: None,
+            video_recovery: VideoRecovery::default(),
         };
         let player = call!(
             state,
             "libvlc_media_player_new",
             unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-            instance
+            state.vlc.instance as _
         );
         if player.is_null() {
             bail!("VLC could not create a player");
@@ -253,18 +391,18 @@ impl Player {
         let player = self.player as *mut c_void;
         unsafe {
             let add_option: libloading::Symbol<unsafe extern "C" fn(*mut c_void, *const c_char)> =
-                self.lib.get(b"libvlc_media_add_option\0")?;
+                self.vlc.lib.get(b"libvlc_media_add_option\0")?;
             let add_slave: libloading::Symbol<unsafe extern "C" fn(*mut c_void, u32, u32, *const c_char) -> i32> =
-                self.lib.get(b"libvlc_media_slaves_add\0")?;
+                self.vlc.lib.get(b"libvlc_media_slaves_add\0")?;
             let set_media: libloading::Symbol<unsafe extern "C" fn(*mut c_void, *mut c_void)> =
-                self.lib.get(b"libvlc_media_player_set_media\0")?;
+                self.vlc.lib.get(b"libvlc_media_player_set_media\0")?;
             let release: libloading::Symbol<unsafe extern "C" fn(*mut c_void)> =
-                self.lib.get(b"libvlc_media_release\0")?;
+                self.vlc.lib.get(b"libvlc_media_release\0")?;
             let stop: libloading::Symbol<unsafe extern "C" fn(*mut c_void)> =
-                self.lib.get(b"libvlc_media_player_stop\0")?;
+                self.vlc.lib.get(b"libvlc_media_player_stop\0")?;
             let media = call!(self, "libvlc_media_new_location",
                 unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
-                self.instance as _, self.location.as_ptr());
+                self.vlc.instance as _, self.location.as_ptr());
             if media.is_null() {
                 bail!("VLC could not open this stream");
             }
@@ -325,6 +463,7 @@ impl Player {
     }
 
     fn seek(&mut self, position: f64) -> Result<()> {
+        self.video_recovery.clear();
         let p = self.player as *mut c_void;
         let time = (position * 1000.0) as i64;
         if (self.waiting_for_piece)() || self.restart.is_some() {
@@ -347,7 +486,65 @@ impl Player {
             self.play_input(position, Some(tracks))?;
             self.restart = Some(Restart { position: time, duration, tracks: Some(tracks) });
         } else {
-            unsafe { call!(self, "libvlc_media_player_set_time", unsafe extern "C" fn(*mut c_void, i64), p, time) };
+            self.set_time(time)?;
+        }
+        Ok(())
+    }
+
+    fn set_time(&self, time: i64) -> Result<()> {
+        unsafe {
+            call!(self, "libvlc_media_player_set_time",
+                unsafe extern "C" fn(*mut c_void, i64), self.player as _, time);
+        }
+        Ok(())
+    }
+
+    fn playback_progress(&self, time: i64) -> Result<Option<PlaybackProgress>> {
+        unsafe {
+            let get_stats: libloading::Symbol<
+                unsafe extern "C" fn(*mut c_void, *mut VlcMediaStats) -> bool,
+            > = self.vlc.lib.get(b"libvlc_media_get_stats\0")?;
+            let release: libloading::Symbol<unsafe extern "C" fn(*mut c_void)> =
+                self.vlc.lib.get(b"libvlc_media_release\0")?;
+            let media = call!(self, "libvlc_media_player_get_media",
+                unsafe extern "C" fn(*mut c_void) -> *mut c_void, self.player as _);
+            if media.is_null() {
+                return Ok(None);
+            }
+            let mut stats = VlcMediaStats::default();
+            let available = get_stats(media, &mut stats);
+            release(media);
+            Ok(available.then_some(PlaybackProgress {
+                time,
+                decoded_video: stats.decoded_video,
+                displayed_pictures: stats.displayed_pictures,
+                played_audio: stats.played_audio,
+            }))
+        }
+    }
+
+    fn recover_video(&mut self, state: i32, time: i64, length: i64) -> Result<()> {
+        if self.paused || self.restart.is_some() || !matches!(state, 1..=3) {
+            self.video_recovery.clear();
+            return Ok(());
+        }
+        let now = Instant::now();
+        let waiting = (self.waiting_for_piece)();
+        if !self.video_recovery.should_sample(now, waiting, state == 3 && time >= 0 && time < length) {
+            return Ok(());
+        }
+        let Some(progress) = self.playback_progress(time)? else {
+            self.video_recovery.baseline = None;
+            return Ok(());
+        };
+        if self.video_recovery.observe(now, progress) {
+            let seekable = unsafe {
+                call!(self, "libvlc_media_player_is_seekable",
+                    unsafe extern "C" fn(*mut c_void) -> i32, self.player as _)
+            };
+            if seekable != 0 && !(self.waiting_for_piece)() {
+                self.set_time(time)?;
+            }
         }
         Ok(())
     }
@@ -360,10 +557,9 @@ impl Drop for Player {
             for (symbol, ptr) in [
                 (b"libvlc_media_player_stop\0".as_slice(), self.player),
                 (b"libvlc_media_player_release\0".as_slice(), self.player),
-                (b"libvlc_release\0".as_slice(), self.instance),
             ] {
                 if ptr != 0 {
-                    if let Ok(f) = self.lib.get::<unsafe extern "C" fn(*mut c_void)>(symbol) {
+                    if let Ok(f) = self.vlc.lib.get::<unsafe extern "C" fn(*mut c_void)>(symbol) {
                         f(ptr as _);
                     }
                 }
@@ -377,8 +573,24 @@ impl Drop for Player {
     }
 }
 pub fn close() -> Result<Value> {
-    drop(PLAYER.lock().unwrap().take());
+    let player = PLAYER.lock().unwrap().take();
+    drop(player);
     Ok(json!({}))
+}
+
+pub fn shutdown() {
+    let vlc = std::mem::replace(&mut *VLC.lock().unwrap(), Vlc::ShuttingDown);
+    let _ = close();
+    drop(vlc);
+}
+
+#[cfg(test)]
+#[allow(dead_code, reason = "used by the main-thread window integration test")]
+pub fn vlc_instance_for_test() -> Option<usize> {
+    match &*VLC.lock().unwrap() {
+        Vlc::Ready(vlc) => Some(vlc.instance),
+        _ => None,
+    }
 }
 pub fn resize(host: usize, r: Rect) -> Result<Value> {
     let guard = PLAYER.lock().unwrap();
@@ -397,6 +609,7 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
     unsafe {
         match action {
             "replay" => {
+                s.video_recovery.clear();
                 s.paused = false;
                 call!(
                     s,
@@ -404,15 +617,10 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
                     unsafe extern "C" fn(*mut c_void) -> i32,
                     p
                 );
-                call!(
-                    s,
-                    "libvlc_media_player_set_time",
-                    unsafe extern "C" fn(*mut c_void, i64),
-                    p,
-                    0
-                );
+                s.set_time(0)?;
             }
             "pause" => {
+                s.video_recovery.clear();
                 s.paused = value != 0.0;
                 call!(
                     s,
@@ -498,6 +706,9 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
                 s.restart = Some(restart);
             }
         }
+        if action == "status" {
+            s.recover_video(state, time, length)?;
+        }
         let audio_track = s.track(false)?;
         let subtitle_track = s.track(true)?;
         let (mut width, mut height) = (0u32, 0u32);
@@ -505,10 +716,17 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
             unsafe extern "C" fn(*mut c_void, u32, *mut u32, *mut u32) -> i32,
             p, 0, &mut width, &mut height);
         Ok(
-            json!({"time":(time.max(0) as f64)/1000.0,"duration":(length.max(0) as f64)/1000.0,"state":state,"width":width,"height":height,"audio":tracks(s,false)?,"subtitles":tracks(s,true)?,"audioTrack":audio_track,"subtitleTrack":subtitle_track}),
+            json!({"time":(time.max(0) as f64)/1000.0,"duration":(length.max(0) as f64)/1000.0,"state":state,"paused":playback_paused(s.paused,state),"width":width,"height":height,"audio":tracks(s,false)?,"subtitles":tracks(s,true)?,"audioTrack":audio_track,"subtitleTrack":subtitle_track}),
         )
     }
 }
+
+// VLC processes set_pause on its input thread, which may be waiting for
+// torrent data. Report the user's intent before VLC acknowledges it.
+fn playback_paused(requested_pause: bool, state: i32) -> bool {
+    requested_pause || matches!(state, 5 | 6)
+}
+
 #[repr(C)]
 struct Track {
     id: i32,
@@ -578,6 +796,92 @@ pub fn subtitle(url: String) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_intent_survives_vlc_waiting_for_torrent_pieces() {
+        for state in [1, 2, 3] {
+            assert!(playback_paused(true, state));
+            assert!(!playback_paused(false, state));
+        }
+        assert!(!playback_paused(false, 4), "a queued resume may still report Paused");
+        assert!(playback_paused(false, 5));
+        assert!(playback_paused(false, 6));
+    }
+
+    #[test]
+    fn video_recovery_seeks_once_after_a_buffered_video_stalls() {
+        let now = Instant::now();
+        let during_wait = now + Duration::from_secs(2);
+        let resumed = during_wait + Duration::from_millis(500);
+        let baseline = PlaybackProgress {
+            time: 5_400,
+            decoded_video: 280,
+            displayed_pictures: 146,
+            played_audio: 307,
+        };
+        let mut recovery = VideoRecovery::default();
+        assert!(!recovery.should_sample(now, false, true));
+        assert!(!recovery.should_sample(during_wait, true, true));
+        assert!(recovery.should_sample(resumed, false, true));
+        assert!(!recovery.observe(resumed, baseline));
+
+        let stalled = PlaybackProgress {
+            time: 6_400,
+            decoded_video: 306,
+            played_audio: 356,
+            ..baseline
+        };
+        assert!(!recovery.observe(resumed + Duration::from_millis(500), PlaybackProgress {
+            time: 5_900,
+            decoded_video: 295,
+            played_audio: 332,
+            ..stalled
+        }));
+        let recovery_time = resumed + Duration::from_secs(1);
+        assert!(recovery.observe(recovery_time, stalled));
+        assert!(!recovery.should_sample(recovery_time, true, true));
+        assert!(!recovery.should_sample(recovery_time + Duration::from_secs(1), false, true));
+        assert!(!recovery.should_sample(recovery_time + RECOVERY_WINDOW, false, true));
+    }
+
+    #[test]
+    fn video_recovery_ignores_normal_playback_and_pauses() {
+        let now = Instant::now();
+        let resumed = now + Duration::from_secs(1);
+        let baseline = PlaybackProgress {
+            time: 8_000,
+            decoded_video: 370,
+            displayed_pictures: 147,
+            played_audio: 431,
+        };
+        let mut recovery = VideoRecovery::default();
+        assert!(!recovery.should_sample(now, true, true));
+        assert!(recovery.should_sample(resumed, false, true));
+        assert!(!recovery.observe(resumed, baseline));
+
+        let later = resumed + Duration::from_secs(1);
+        let advancing = PlaybackProgress {
+            time: 9_000,
+            decoded_video: 423,
+            displayed_pictures: 172,
+            played_audio: 478,
+        };
+        assert!(!recovery.observe(later, advancing));
+        assert!(!recovery.observe(later + Duration::from_secs(1), advancing));
+        assert!(!recovery.observe(later + Duration::from_secs(2), PlaybackProgress {
+            time: 11_000,
+            played_audio: 572,
+            ..advancing
+        }));
+        assert!(!recovery.should_sample(later + Duration::from_secs(3), false, false));
+        assert!(recovery.should_sample(later + Duration::from_secs(4), false, true));
+        assert!(!recovery.observe(later + Duration::from_secs(4), PlaybackProgress {
+            time: 12_000,
+            decoded_video: 474,
+            played_audio: 595,
+            ..advancing
+        }));
+    }
 
     #[test]
     fn widescreen_fits_existing_width_without_cropping() {

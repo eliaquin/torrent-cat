@@ -38,3 +38,25 @@ Test fixtures and profiles are local, ignored files and are not included in the 
 
 - With embedded VLC and a partially downloaded file, seek to a missing segment and then back to a playable segment while the first read is still pending. VLC should resume at the latest position, and the old torrent reader should close while its piece is still missing.
 - Repeat while paused and with a different playback speed, audio track, or subtitle selected. A recovered input should keep those settings, including external subtitle files.
+
+## VLC instance reuse — 2026-12-10
+
+Run the AppKit regression with VLC 3 installed and a local video fixture:
+
+```sh
+VLC_PLUGIN_PATH=/Applications/VLC.app/Contents/MacOS/plugins \
+TORRENTCAT_TEST_VLC_MEDIA=/path/to/test-video.mp4 \
+cargo test --locked --manifest-path src-tauri/Cargo.toml --test window_resize
+```
+
+It plays the fixture twice, checks that closing playback tears down the active player while preserving the VLC instance, then verifies that application shutdown releases the instance and rejects a late open.
+
+## Video recovery after buffering — 2026-12-10
+
+- Play a partially downloaded HEVC/AAC MKV with embedded VLC on macOS. Hold back pieces until playback stalls, then allow the pieces to arrive. If audio and video decoding advance while the picture stays frozen, VLC should seek once to the current position and resume displaying frames.
+- Repeat with a video that buffers and resumes normally. Playback should continue without an automatic seek.
+
+## Pausing while VLC waits for pieces — 2026-12-10
+
+- Pause during initial loading or after seeking into a missing segment. The button should stay on Play while VLC waits, and playback should remain paused when the pieces arrive.
+- Repeat and press Play before releasing the pieces. The video should resume when those pieces arrive.

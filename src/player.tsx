@@ -15,6 +15,7 @@ type NativeStatus = {
   time: number;
   duration: number;
   state: number;
+  paused: boolean;
   width: number;
   height: number;
   audio: Track[];
@@ -79,6 +80,7 @@ export function Player({
     lastSaved = useRef(0),
     ended = useRef(false),
     nativeReady = useRef(false),
+    nativePlayback = useRef<{ paused: boolean; pending?: Promise<void> }>({ paused: false }),
     subtitleRequest = useRef(0);
   const torrent = data.torrents.find((t) => t.id === playing.id);
   const download = torrent?.stats?.state === "live" && !torrent.stats.finished ? torrent.stats : null;
@@ -177,6 +179,7 @@ export function Player({
     if (!url) return;
     const gen = ++session.current;
     nativeReady.current = false;
+    nativePlayback.current = { paused: false };
     setNative(null);
     void (async () => {
       await invoke("native_close").catch(() => {});
@@ -239,18 +242,24 @@ export function Player({
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       if (engine === "vlc" && nativeReady.current) {
+        const requestSession = session.current;
+        const playback = nativePlayback.current;
+        const pausePending = !!playback.pending;
         try {
           const s = await invoke<NativeStatus>("native_action", {
             action: "status",
             value: 0,
           });
-          if (live) {
+          if (live && requestSession === session.current) {
             setNative(s);
             setVideoSize((old) => old.width === s.width && old.height === s.height ? old : { width: s.width, height: s.height });
             setTime(s.time);
             setDuration(s.duration);
             position.current = s.time;
-            setPaused(s.state === 4 || s.state === 6 || s.state === 5);
+            if (!pausePending && playback === nativePlayback.current) {
+              playback.paused = s.paused;
+              setPaused(s.paused);
+            }
             if (s.state === 7) {
               setMessage("VLC could not decode this media.");
               setFailed(true);
@@ -284,11 +293,21 @@ export function Player({
   }, [time]);
   const toggle = () => {
     if (engine === "vlc") {
-      if (native?.state === 6 || native?.state === 5) {
-        ended.current = false;
-        void control("replay", 0);
-      } else void control("pause", paused ? 0 : 1);
-      setPaused(!paused);
+      if (!nativeReady.current) return;
+      const previous = nativePlayback.current;
+      const replay = !previous.pending && (native?.state === 6 || native?.state === 5);
+      if (replay) ended.current = false;
+      const next: typeof previous = { paused: !replay && !previous.paused };
+      const requestSession = session.current;
+      nativePlayback.current = next;
+      setPaused(next.paused);
+      const apply = async () => {
+        if (requestSession === session.current) {
+          await control(replay ? "replay" : "pause", next.paused ? 1 : 0);
+        }
+      };
+      next.pending = previous.pending ? previous.pending.then(apply) : apply();
+      void next.pending.finally(() => { next.pending = undefined; });
     } else if (video.current) {
       // A pending play() rejects with AbortError when a pause, reload or
       // unmount supersedes it; that is expected, not a playback failure.
@@ -573,6 +592,7 @@ export function Player({
             <Button
               icon={paused ? "play_arrow" : "pause"}
               title={paused ? "Play" : "Pause"}
+              disabled={engine === "vlc" && !nativeReady.current}
               onClick={toggle}
             />
             <Button
