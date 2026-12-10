@@ -38,7 +38,7 @@ function App() {
     [expanded, setExpanded] = useState<number | null>(null),
     [more, setMore] = useState<number | null>(null);
   const [selection, setSelection] = useState<Set<number> | null>(null);
-  const [modal, setModal] = useState<"add" | "import" | null>(null),
+  const [addDialogOpen, setAddDialogOpen] = useState(false),
     [address, setAddress] = useState(""),
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(""),
@@ -83,7 +83,7 @@ function App() {
   };
   const add = async (a: string) => {
     if (!a.trim()) return;
-    setModal(null);
+    setAddDialogOpen(false);
     setAddress("");
     await work("Adding torrent…", async () => {
       await invoke("add_torrent", { address: a });
@@ -151,7 +151,7 @@ function App() {
     );
     cleanups.push(
       listen<string>("menu", async ({ payload }) => {
-        if (payload === "add") setModal("add");
+        if (payload === "add") setAddDialogOpen(true);
         if (payload === "open") await actions.current.files();
         if (payload === "create") {
           await actions.current.back();
@@ -205,7 +205,7 @@ function App() {
       if (e.key === "Escape") {
         // The player owns Escape: fullscreen first, then back to the library.
         if (current.current.page === "player") return;
-        setModal(null);
+        setAddDialogOpen(false);
         setMore(null);
         setSelection(null);
         if (current.current.page !== "home") void actions.current.back();
@@ -380,7 +380,7 @@ function App() {
             </aside>
             <div className="library-workspace">
               <div className="shelf-toolbar">
-                <Button icon="add" onClick={() => setModal("add")}>Add torrent…</Button>
+                <Button icon="add" onClick={() => setAddDialogOpen(true)}>Add torrent…</Button>
                 <div className="shelf-actions">
                   <Button
                     icon="checklist"
@@ -730,17 +730,9 @@ function App() {
                         Clear filters
                       </Button>
                     ) : (
-                      <div className="empty-actions">
-                        <Button icon="add" onClick={() => setModal("add")}>
-                          Add torrent…
-                        </Button>
-                        <Button
-                          icon="folder_open"
-                          onClick={() => setModal("import")}
-                        >
-                          Import existing library
-                        </Button>
-                      </div>
+                      <Button icon="add" onClick={() => setAddDialogOpen(true)}>
+                        Add torrent…
+                      </Button>
                     )}
                   </div>
                 )}
@@ -782,8 +774,8 @@ function App() {
           />
         ) : null}
       </main>
-      {modal === "add" && (
-        <Dialog title="Open torrent address" close={() => setModal(null)}>
+      {addDialogOpen && (
+        <Dialog title="Open torrent address" close={() => setAddDialogOpen(false)}>
           <p>Paste a magnet link, torrent URL or info hash.</p>
           <form
             onSubmit={(e) => {
@@ -853,39 +845,6 @@ function App() {
               onClick={() => void confirmRemoval(remove, deleteData && canDeleteData)}
             >
               {deleteData ? "Delete data and remove" : "Remove from library"}
-            </Button>
-          </div>
-        </Dialog>
-      )}
-      {modal === "import" && data && (
-        <Dialog
-          title="Import your existing library"
-          close={() => setModal(null)}
-        >
-          <p>
-            Quit the original TorrentCat first so both apps don’t write to the
-            same downloads. Imported torrents start paused and verify their
-            existing data when resumed.
-          </p>
-          <p className="muted">Your original profile remains unchanged.</p>
-          <div className="dialog-actions">
-            <Button onClick={() => setModal(null)}>Cancel</Button>
-            <Button
-              className="shelf-primary"
-              onClick={() => {
-                setModal(null);
-                void work("Importing library…", async () => {
-                  const result = await invoke<{
-                    imported: number;
-                    errors: string[];
-                  }>("import_legacy", { path: data.tools.legacyProfile });
-                  setNotice(
-                    `Imported ${result.imported} torrents, paused.${result.errors.length ? " " + result.errors.join("; ") : ""}`,
-                  );
-                });
-              }}
-            >
-              Original app is closed — import
             </Button>
           </div>
         </Dialog>

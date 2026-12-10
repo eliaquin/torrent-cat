@@ -771,11 +771,6 @@ a {
 .danger {
   color: var(--danger-text, #ffb3aa) !important;
 }
-.empty-actions {
-  display: flex;
-  justify-content: center;
-  gap: 10px;
-}
 .shelf-footer > button {
   border: 0;
   background: none;

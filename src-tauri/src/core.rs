@@ -47,7 +47,6 @@ pub struct Profile {
     pub version: u32,
     pub prefs: Preferences,
     pub positions: HashMap<String, f64>,
-    pub imported: Vec<String>,
     pub suspended_for_playback: Vec<String>,
     pub torrent_order: Vec<String>,
 }
@@ -398,88 +397,6 @@ impl Core {
             .await?;
         self.record_added(&response.details.info_hash).await?;
         Ok(serde_json::to_value(response)?)
-    }
-    pub async fn import_legacy(&self, path: String) -> Result<Value> {
-        let base = PathBuf::from(path).canonicalize()?;
-        let saved: Value =
-            serde_json::from_slice(&tokio::fs::read(base.join("config.json")).await?)?;
-        let torrents = saved["torrents"]
-            .as_array()
-            .context("No torrent library found in this profile")?;
-        let mut imported = 0;
-        let mut errors = Vec::new();
-        for torrent in torrents {
-            let Some(hash) = torrent["infoHash"]
-                .as_str()
-                .filter(|h| h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit()))
-            else {
-                continue;
-            };
-            if self.profile.lock().await.imported.iter().any(|h| h == hash) {
-                continue;
-            }
-            let path = torrent["path"].as_str().unwrap_or("");
-            if !Path::new(path).is_dir() {
-                errors.push(format!(
-                    "{}: download location unavailable",
-                    torrent["name"].as_str().unwrap_or(hash)
-                ));
-                continue;
-            }
-            let filename = torrent["torrentFileName"]
-                .as_str()
-                .filter(|name| {
-                    let p = Path::new(name);
-                    p.components().count() == 1
-                        && matches!(p.components().next(), Some(std::path::Component::Normal(_)))
-                })
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{hash}.torrent"));
-            let metadata = base.join("Torrents").join(&filename);
-            let metadata = if metadata.exists() {
-                metadata
-            } else {
-                base.join("torrents").join(&filename)
-            };
-            let address = if metadata.exists() {
-                metadata.to_string_lossy().into_owned()
-            } else {
-                torrent["magnetURI"].as_str().unwrap_or("").to_owned()
-            };
-            match self.add(address, Some(path.into()), true, true).await {
-                Ok(response) => {
-                    if let (Some(id), Some(selections)) =
-                        (response["id"].as_u64(), torrent["selections"].as_array())
-                    {
-                        let selected: std::collections::HashSet<usize> = selections
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, v)| v.as_bool().filter(|v| *v).map(|_| i))
-                            .collect();
-                        let _ = self
-                            .api
-                            .api_torrent_action_update_only_files(
-                                TorrentIdOrHash::Id(id as usize),
-                                &selected,
-                            )
-                            .await;
-                    }
-                    let mut profile = self.profile.lock().await;
-                    profile.imported.push(hash.into());
-                    if let Some(files) = torrent["files"].as_array() {
-                        for (i, file) in files.iter().enumerate() {
-                            if let Some(t) = file["currentTime"].as_f64() {
-                                profile.positions.insert(format!("{hash}:{i}"), t);
-                            }
-                        }
-                    }
-                    self.save(&profile).await?;
-                    imported += 1;
-                }
-                Err(e) => errors.push(format!("{}: {e}", torrent["name"].as_str().unwrap_or(hash))),
-            }
-        }
-        Ok(json!({"imported":imported,"errors":errors}))
     }
 }
 

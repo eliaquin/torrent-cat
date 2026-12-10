@@ -16,7 +16,11 @@ pub fn tool(name: &str) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 pub fn tools() -> Value {
-    json!({"ffmpeg":tool("ffmpeg").is_some(),"ffprobe":tool("ffprobe").is_some(),"vlc":Path::new("/Applications/VLC.app/Contents/MacOS/lib/libvlc.dylib").is_file(),"legacyProfile":crate::core::home().join("Library/Application Support/WebTorrent").to_string_lossy()})
+    json!({
+        "ffmpeg": tool("ffmpeg").is_some(),
+        "ffprobe": tool("ffprobe").is_some(),
+        "vlc": Path::new("/Applications/VLC.app/Contents/MacOS/lib/libvlc.dylib").is_file(),
+    })
 }
 async fn run(name: &str, args: Vec<String>, seconds: u64) -> Result<Vec<u8>> {
     let exe =

@@ -431,66 +431,54 @@ async fn deleting_torrent_data_removes_only_empty_torrent_folders() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_import_is_paused_idempotent_and_preserves_source() {
+async fn existing_library_opens_with_legacy_import_history_in_profile() {
     let root = tempfile::tempdir().unwrap();
-    let downloads = root.path().join("downloads");
-    let source = downloads.join("collection");
-    std::fs::create_dir_all(&source).unwrap();
-    std::fs::write(source.join("movie.mp4"), b"untouched fixture").unwrap();
-    std::fs::write(source.join("notes.txt"), b"notes").unwrap();
-    let legacy = root.path().join("legacy");
-    std::fs::create_dir_all(legacy.join("Torrents")).unwrap();
-    let metadata = legacy.join("Torrents/custom-name.torrent");
-    let creator = Core::new(root.path().join("creator"), true).await.unwrap();
-    let made = creator
+    let source = root.path().join("collection");
+    let profile_dir = root.path().join("profile");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("movie.mp4"), b"existing fixture").unwrap();
+
+    let core = Core::new(profile_dir.clone(), true).await.unwrap();
+    let added = core
         .create(
             source.to_string_lossy().into(),
-            metadata.to_string_lossy().into(),
+            root.path().join("collection.torrent").to_string_lossy().into(),
             true,
-            "".into(),
-            vec!["http://127.0.0.1:1/announce".into()],
+            String::new(),
+            Vec::new(),
         )
         .await
         .unwrap();
-    let hash = made["details"]["info_hash"].as_str().unwrap();
-    creator.api.session().stop().await;
-    let config = serde_json::to_vec(&serde_json::json!({"torrents":[{"infoHash":hash,"name":"collection","path":downloads,"torrentFileName":"custom-name.torrent","selections":[true,false],"files":[{"currentTime":42.0},{}]}]})).unwrap();
-    std::fs::write(legacy.join("config.json"), &config).unwrap();
-    let core = Core::new(root.path().join("new"), true).await.unwrap();
-    let imported = core
-        .import_legacy(legacy.to_string_lossy().into())
-        .await
-        .unwrap();
-    assert_eq!(imported["imported"], 1);
-    assert_eq!(imported["errors"], serde_json::json!([]));
-    let list = core.api.api_torrent_list().torrents;
-    let id = list[0].id.unwrap();
+    let hash = added["details"]["info_hash"].as_str().unwrap();
+    let id = added["id"].as_u64().unwrap() as usize;
     let handle = core.api.mgr_handle(TorrentIdOrHash::Id(id)).unwrap();
-    timeout(Duration::from_secs(10), handle.wait_until_initialized())
+    timeout(Duration::from_secs(10), handle.wait_until_completed())
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        handle.stats().state,
-        librqbit::TorrentStatsState::Paused
-    ));
-    assert_eq!(list[0].output_folder, source.to_string_lossy());
-    assert_eq!(
-        core.profile.lock().await.positions[&format!("{hash}:0")],
-        42.0
-    );
-    assert_eq!(
-        core.import_legacy(legacy.to_string_lossy().into())
-            .await
-            .unwrap()["imported"],
-        0
-    );
-    assert_eq!(std::fs::read(legacy.join("config.json")).unwrap(), config);
+    core.media.shutdown().await;
+    core.api.session().stop().await;
+    drop(core);
+
+    let key = format!("{hash}:0");
+    let profile_path = profile_dir.join("profile.json");
+    let mut profile: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+    profile["imported"] = serde_json::json!([hash]);
+    profile["positions"][&key] = serde_json::json!(42.0);
+    std::fs::write(&profile_path, serde_json::to_vec(&profile).unwrap()).unwrap();
+
+    let reopened = Core::new(profile_dir, true).await.unwrap();
+    let list = reopened.api.api_torrent_list().torrents;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, Some(id));
+    assert_eq!(reopened.profile.lock().await.positions[&key], 42.0);
     assert_eq!(
         std::fs::read(source.join("movie.mp4")).unwrap(),
-        b"untouched fixture"
+        b"existing fixture"
     );
-    core.api.session().stop().await;
+    reopened.media.shutdown().await;
+    reopened.api.session().stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

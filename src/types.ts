@@ -36,13 +36,11 @@ export type Snapshot = {
   profile: {
     prefs: Preferences;
     positions: Record<string, number>;
-    imported: string[];
   };
   tools: {
     vlc: boolean;
     ffmpeg: boolean;
     ffprobe: boolean;
-    legacyProfile: string;
   };
   downloadPathExists: boolean;
   version: string;

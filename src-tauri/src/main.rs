@@ -191,10 +191,6 @@ async fn create_torrent(
         .map_err(err)
 }
 #[tauri::command]
-async fn import_legacy(s: tauri::State<'_, AppState>, path: String) -> Cmd<Value> {
-    s.core.import_legacy(path).await.map_err(err)
-}
-#[tauri::command]
 async fn reveal_torrent(s: tauri::State<'_, AppState>, id: usize) -> Cmd<()> {
     let d = s
         .core
@@ -496,7 +492,6 @@ fn main() {
             subtitle_file,
             subtitle_embedded,
             create_torrent,
-            import_legacy,
             reveal_torrent,
             export_torrent,
             external_player,
