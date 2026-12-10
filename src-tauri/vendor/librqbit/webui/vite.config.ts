@@ -11,6 +11,7 @@ export default defineConfig({
     port: 3031,
   },
   build: {
+    target: ["chrome107", "edge107", "firefox104", "safari16"],
     manifest: true,
   },
 });

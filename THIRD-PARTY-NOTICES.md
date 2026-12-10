@@ -25,7 +25,7 @@ VLC and FFmpeg are discovered on the user's machine and are not redistributed in
 
 ## Patched torrent engine
 
-`src-tauri/vendor/` contains modified copies of librqbit and librqbit-tracker-comms 9.0.1 by the rqbit contributors, licensed under Apache-2.0. Source provenance and changes are recorded in [the vendor notes](src-tauri/vendor/README.md); each crate includes its license.
+`src-tauri/vendor/` contains modified copies of librqbit, librqbit-tracker-comms, librqbit-bencode and librqbit-peer-protocol 9.1.0 by the rqbit contributors, licensed under Apache-2.0. Each crate includes its license. See [the vendor notes](src-tauri/vendor/README.md) for source provenance and changes.
 
 ## Dependency licenses
 

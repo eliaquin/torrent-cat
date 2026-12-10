@@ -47,7 +47,7 @@ Validación final F2: `cargo test --manifest-path src-tauri/Cargo.toml --locked 
 
 ## F3: presupuestos de entradas
 
-Se vendoriza `librqbit-bencode` 9.0.1 (mismo commit upstream que el motor) para que las restricciones también cubran DHT, extensiones, metainfo, campos desconocidos y deserializadores directos. Presupuestos: 32 MiB de entrada bencode/metadata, 64 contenedores anidados y 1.000.000 de valores; las cadenas quedan limitadas por el presupuesto total. Conversión numérica comprobada, sin overflow ni acceso `unsafe` al extraer cadenas. Son límites de representación/trabajo, no una afirmación sobre el RSS total del proceso.
+Se vendoriza `librqbit-bencode` 9.1.0 (mismo commit upstream que el motor) para que las restricciones también cubran DHT, extensiones, metainfo, campos desconocidos y deserializadores directos. Presupuestos: 32 MiB de entrada bencode/metadata, 64 contenedores anidados y 1.000.000 de valores; las cadenas quedan limitadas por el presupuesto total. Conversión numérica comprobada, sin overflow ni acceso `unsafe` al extraer cadenas. Son límites de representación/trabajo, no una afirmación sobre el RSS total del proceso.
 
 El tracker admite cuerpos HTTP de hasta 1 MiB, 2.000 peers por respuesta y un ID de hasta 4 KiB. HTTP se lee por fragmentos, sin reservar memoria a partir de Content-Length. Las descargas de metadata por URL tienen además un plazo de 30 s. Las lecturas locales/ stdin se detienen en el límite más un byte para detectar exceso. Los deadlines de anuncios usan suma comprobada y las respuestas inválidas siguen el backoff normal.
 
@@ -101,7 +101,7 @@ Validación: pruebas con reloj Tokio simulado comprueban instantes exactos, pér
 
 ## F8: negociación incremental y PEX
 
-El mapa de extensiones es opcional y sus actualizaciones son incrementales: campos ausentes conservan su ID, cero desactiva y IDs activos duplicados se rechazan sin aplicar parcialmente el cambio. El writer toma un snapshot del mapa al serializar y descarta payloads pendientes de una extensión desactivada. El serializador también rechaza cero, reservado al handshake. Estas reglas se aplican en la copia vendorizada de `librqbit-peer-protocol` 9.0.1, del mismo commit upstream que los otros componentes; no se cambian versiones del lock. Se omite únicamente el benchmark y su dependencia Criterion.
+El mapa de extensiones es opcional y sus actualizaciones son incrementales: campos ausentes conservan su ID, cero desactiva y IDs activos duplicados se rechazan sin aplicar parcialmente el cambio. El writer toma un snapshot del mapa al serializar y descarta payloads pendientes de una extensión desactivada. El serializador también rechaza cero, reservado al handshake. Estas reglas se aplican en la copia vendorizada de `librqbit-peer-protocol` 9.1.0, del mismo commit upstream que los otros componentes. Se omite únicamente el benchmark y su dependencia Criterion.
 
 PEX mantiene un solo worker por conexión. Activar, repetir, desactivar y reactivar modifica su estado sin duplicar tareas ni reiniciar su intervalo. Los ticks perdidos no se recuperan en ráfaga. Los contactos locales se filtran antes del límite de 50 y antes de crear el payload enviado a un peer público; también se excluyen direcciones inválidas, puerto cero y el propio destinatario. Se normalizan IPv4 mapeadas en IPv6 al clasificar su alcance. La vista del destinatario solo incorpora contactos que el writer confirma como escritos; el intervalo empieza después de esa confirmación, por lo que una cola lenta no genera mensajes seguidos.
 

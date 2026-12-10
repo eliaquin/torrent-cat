@@ -125,7 +125,7 @@ async fn cache_key(path: &Path, kind: &str) -> Result<String> {
         m.len(),
         m.modified()?
     ));
-    Ok(format!("{:x}", h.finalize()))
+    Ok(hex::encode(h.finalize()))
 }
 pub async fn convert(core: &Core, id: usize, index: usize, audio: Option<usize>) -> Result<String> {
     let path = core.file_path(id, index, true)?;

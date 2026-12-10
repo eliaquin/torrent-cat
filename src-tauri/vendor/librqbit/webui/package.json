@@ -24,12 +24,12 @@
     "@types/lodash.sortby": "^4.7.9",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "@vitejs/plugin-react": "^5",
+    "@vitejs/plugin-react": "^6.3.1",
     "autoprefixer": "^10.4.16",
     "prettier": "^3.7",
     "tailwindcss": "^4.1.18",
-    "typescript": "^5.3.2",
-    "vite": "^7",
-    "vite-plugin-svgr": "^4.2.0"
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vite-plugin-svgr": "^5.2.0"
   }
 }

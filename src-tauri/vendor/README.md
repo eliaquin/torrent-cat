@@ -1,8 +1,8 @@
 # Patched rqbit components
 
-`librqbit`, `librqbit-tracker-comms`, `librqbit-bencode` and `librqbit-peer-protocol` are vendored from the published 9.0.1 crates,
+`librqbit`, `librqbit-tracker-comms`, `librqbit-bencode` and `librqbit-peer-protocol` are vendored from the published 9.1.0 crates,
 upstream [ikatson/rqbit](https://github.com/ikatson/rqbit) commit
-`a499d2f243d124e144aef137afe7cb304a6e3f36`.
+`4309d38769ef93f6ee4f01a1ab147009a197fa8f`.
 All retain their Apache-2.0 license; see `LICENSE-APACHE` in each directory.
 The application uses these copies through `[patch.crates-io]`.
 

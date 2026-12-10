@@ -9,7 +9,6 @@ fn run_cmd(cwd: &Path, cmd: &str) -> anyhow::Result<()> {
     #[cfg(not(target_os = "windows"))]
     let (shell, shell_args) = ("sh", ["-c"].as_slice());
 
-    // Run "npm install" in the webui directory
     let output = Command::new(shell)
         .args(shell_args)
         .arg(cmd)
@@ -46,9 +45,10 @@ fn main() {
         let webui_src_dir = webui_dir.join("src");
 
         println!("cargo:rerun-if-changed={}", webui_src_dir.to_str().unwrap());
+        println!("cargo:rerun-if-changed=webui/package.json");
+        println!("cargo:rerun-if-changed=webui/package-lock.json");
 
-        // Run "npm install && npm run build" in the webui directory
-        for cmd in ["npm install", "npm run build"] {
+        for cmd in ["npm ci", "npm run build"] {
             run_cmd(webui_dir, cmd).unwrap();
         }
     }
