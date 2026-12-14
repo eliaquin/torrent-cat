@@ -12,6 +12,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub const VLC_ROOT: &str = "/Applications/VLC.app/Contents/MacOS";
+
 static VLC: Mutex<Vlc> = Mutex::new(Vlc::Uninitialized);
 static PLAYER: Mutex<Option<Player>> = Mutex::new(None);
 static WINDOW_FIT: Mutex<Option<WindowConstraints>> = Mutex::new(None);
@@ -252,7 +254,7 @@ impl VlcInstance {
 
     fn load() -> Result<Self> {
         unsafe {
-            let root = "/Applications/VLC.app/Contents/MacOS";
+            let root = VLC_ROOT;
             let core: Library = libloading::os::unix::Library::open(
                 Some(format!("{root}/lib/libvlccore.dylib")),
                 libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL,
@@ -558,10 +560,10 @@ impl Drop for Player {
                 (b"libvlc_media_player_stop\0".as_slice(), self.player),
                 (b"libvlc_media_player_release\0".as_slice(), self.player),
             ] {
-                if ptr != 0 {
-                    if let Ok(f) = self.vlc.lib.get::<unsafe extern "C" fn(*mut c_void)>(symbol) {
-                        f(ptr as _);
-                    }
+                if ptr != 0
+                    && let Ok(f) = self.vlc.lib.get::<unsafe extern "C" fn(*mut c_void)>(symbol)
+                {
+                    f(ptr as _);
                 }
             }
             if self.view != 0 {

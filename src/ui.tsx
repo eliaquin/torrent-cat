@@ -31,8 +31,10 @@ export function Dialog({
   useEffect(() => {
     const previous = document.activeElement as HTMLElement;
     const el = ref.current;
-    const first = el?.querySelector<HTMLElement>("input,button");
-    first?.focus();
+    // React may already have focused the address field via autoFocus.
+    if (!el?.contains(document.activeElement)) {
+      el?.querySelector<HTMLElement>("input,button")?.focus();
+    }
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();

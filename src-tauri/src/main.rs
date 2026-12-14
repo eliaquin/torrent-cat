@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod cache;
 mod core;
 mod defaults;
 mod inbox;
@@ -14,6 +15,7 @@ mod power;
 #[cfg(test)]
 mod tracker_tests;
 mod watcher;
+mod youtube;
 use core::{Core, Preferences};
 use librqbit::api::TorrentIdOrHash;
 use serde_json::Value;
@@ -42,10 +44,40 @@ struct AppState {
     core: Arc<Core>,
     inputs: std::sync::Mutex<inbox::Inbox>,
     power: tokio::sync::Mutex<power::PlaybackPower>,
+    youtube: youtube::Downloads,
 }
 #[tauri::command]
 async fn snapshot(s: tauri::State<'_, AppState>) -> Cmd<Value> {
     s.core.snapshot().await.map_err(err)
+}
+#[tauri::command]
+async fn download_youtube(
+    s: tauri::State<'_, AppState>,
+    address: String,
+    progress: tauri::ipc::Channel<u8>,
+) -> Cmd<Option<String>> {
+    let download = s.youtube.begin().map_err(err)?;
+    let folder = PathBuf::from(&s.core.profile.lock().await.prefs.download_path);
+    download
+        .download(
+            &s.core.directory,
+            &folder,
+            &address,
+            jobs::tool("ffmpeg"),
+            |percent| {
+                let _ = progress.send(percent);
+            },
+        )
+        .await
+        .map_err(err)
+}
+#[tauri::command]
+fn cancel_youtube_download(s: tauri::State<'_, AppState>) {
+    s.youtube.cancel();
+}
+#[tauri::command]
+async fn show_youtube_download(s: tauri::State<'_, AppState>, reveal: bool) -> Cmd<()> {
+    s.youtube.show(&s.core.directory, reveal).await.map_err(err)
 }
 #[tauri::command]
 async fn file_pieces(
@@ -112,12 +144,7 @@ async fn preferences(s: tauri::State<'_, AppState>, prefs: Preferences) -> Cmd<(
 }
 #[tauri::command]
 async fn save_position(s: tauri::State<'_, AppState>, key: String, position: f64) -> Cmd<()> {
-    if !position.is_finite() || position < 0.0 {
-        return Err("Invalid position".into());
-    }
-    let mut p = s.core.profile.lock().await;
-    p.positions.insert(key, position);
-    s.core.save(&p).await.map_err(err)
+    s.core.save_position(key, position).await.map_err(err)
 }
 #[tauri::command]
 async fn stream_file(s: tauri::State<'_, AppState>, id: usize, index: usize) -> Cmd<String> {
@@ -317,10 +344,10 @@ fn take_inputs(s: tauri::State<AppState>) -> Vec<String> {
 }
 
 fn deliver_input(app: &tauri::AppHandle, value: String) {
-    if let Some(state) = app.try_state::<AppState>() {
-        if let Some(input) = state.inputs.lock().unwrap().push(value) {
-            let _ = app.emit("open-input", input);
-        }
+    if let Some(state) = app.try_state::<AppState>()
+        && let Some(input) = state.inputs.lock().unwrap().push(value)
+    {
+        let _ = app.emit("open-input", input);
     }
 }
 
@@ -412,7 +439,7 @@ fn main() {
     unsafe {
         std::env::set_var(
             "VLC_PLUGIN_PATH",
-            "/Applications/VLC.app/Contents/MacOS/plugins",
+            format!("{}/plugins", native::VLC_ROOT),
         );
     }
     tracing_subscriber::fmt().with_env_filter("warn").init();
@@ -441,10 +468,7 @@ fn main() {
                 directory,
                 std::env::var_os("TORRENTCAT_OFFLINE").is_some(),
             ))?;
-            let mut inputs: Vec<String> = std::env::args()
-                .skip(1)
-                .filter(|s| s.ends_with(".torrent") || s.starts_with("magnet:"))
-                .collect();
+            let mut inputs: Vec<String> = std::env::args().skip(1).collect();
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 inputs.extend(urls.into_iter().map(|u| u.to_string()));
             }
@@ -456,6 +480,7 @@ fn main() {
                 core: core.clone(),
                 inputs: std::sync::Mutex::new(inbox),
                 power: tokio::sync::Mutex::new(power::PlaybackPower::default()),
+                youtube: youtube::Downloads::default(),
             });
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
@@ -476,6 +501,9 @@ fn main() {
             default_handlers,
             set_default_handlers,
             snapshot,
+            download_youtube,
+            cancel_youtube_download,
+            show_youtube_download,
             file_pieces,
             add_torrent,
             repair_metadata,
@@ -507,8 +535,13 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Unable to start TorrentCat");
     app.run(move |app, event| match event {
-        tauri::RunEvent::ExitRequested { api, .. } => {
-            if !quitting.swap(true, Ordering::SeqCst) {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            if quitting.swap(true, Ordering::SeqCst) {
+                // Ignore repeated user quit requests while allowing h.exit(0) below.
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            } else {
                 api.prevent_exit();
                 let h = app.clone();
                 let c = app.state::<AppState>().core.clone();
@@ -519,8 +552,13 @@ fn main() {
                     if let Err(error) = h.state::<AppState>().power.lock().await.shutdown().await {
                         eprintln!("Unable to release playback sleep prevention: {error}");
                     }
+                    if let Err(error) = h.state::<AppState>().youtube.shutdown().await {
+                        eprintln!("{error}");
+                    }
                     c.media.shutdown().await;
-                    let _ = c.restore_playback_transfers().await;
+                    if let Err(error) = c.restore_playback_transfers().await {
+                        eprintln!("Unable to restore transfers on exit: {error}");
+                    }
                     c.api.session().stop().await;
                     h.exit(0);
                 });

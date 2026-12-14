@@ -55,6 +55,11 @@ mod tests {
         assert_eq!(inbox.push("--unused-flag".into()), None);
         assert_eq!(inbox.ready(), vec!["/tmp/One Two.torrent"]);
         assert!(inbox.ready().is_empty());
+        let mut launch = Inbox::default();
+        let magnet = "stream-magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+        launch.push(magnet.into());
+        launch.push("/tmp/Example.TORRENT".into());
+        assert_eq!(launch.ready(), vec![magnet, "/tmp/Example.TORRENT"]);
         assert_eq!(
             inbox.push("/tmp/next.torrent".into()),
             Some("/tmp/next.torrent".into())

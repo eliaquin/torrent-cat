@@ -1,4 +1,5 @@
 import test from "node:test";
+import { addressKind } from "../src/address.ts";
 import assert from "node:assert/strict";
 import { posterFileIndex } from "../src/types.ts";
 import { createPlaybackSelection } from "../src/playback-selection.ts";
@@ -107,4 +108,26 @@ test("invalid explicit selection does not replace the last played file", () => {
     assert.equal(select(seriesTorrent(), invalid), -1);
     assert.equal(select(seriesTorrent()), 2);
   }
+});
+
+test("YouTube links stay distinct from torrent inputs", () => {
+  for (const address of [
+    "https://youtu.be/jNQXAC9IVRw?si=ignored",
+    " https://www.youtube.com/watch?v=jNQXAC9IVRw&list=ignored ",
+    "https://m.youtube.com/shorts/jNQXAC9IVRw",
+  ]) assert.equal(addressKind(address), "video", address);
+
+  for (const address of [
+    "http://youtu.be/jNQXAC9IVRw",
+    "https://youtube.com:8080/watch?v=jNQXAC9IVRw",
+    "https://user@youtu.be/jNQXAC9IVRw",
+    "https://www.youtube.com/playlist?list=ignored",
+    "https://youtube.com/watch?v=short",
+    "https://youtu.be/jNQXAC9IVRw/extra",
+  ]) assert.equal(addressKind(address), "invalid-video", address);
+
+  for (const address of [
+    "/tmp/movies.torrent", "magnet:?xt=urn:btih:abc", "https://example.com/video.torrent",
+    "https://youtube.com.example.org/video.torrent",
+  ]) assert.equal(addressKind(address), "torrent", address);
 });

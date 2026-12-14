@@ -19,7 +19,12 @@ async fn oversized_metadata_url_fails_and_a_valid_url_still_loads() {
         for valid in [false, true] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut req = [0; 4096];
-            socket.read(&mut req).await.unwrap();
+            let mut used = 0;
+            while !req[..used].ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut req[used..]).await.unwrap();
+                assert!(n > 0, "incomplete or oversized HTTP request");
+                used += n;
+            }
             let body = if valid { metadata.as_slice() } else { &[] };
             let len = if valid {
                 metadata.len()

@@ -8,6 +8,10 @@ use objc2::{class, msg_send, runtime::AnyObject};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 fn main() {
+    // Match app startup before AppKit can create any worker threads.
+    unsafe {
+        std::env::set_var("VLC_PLUGIN_PATH", format!("{}/plugins", native::VLC_ROOT));
+    }
     objc2::rc::autoreleasepool(|_| unsafe {
         let _app = objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().expect("AppKit main thread"));
         let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];

@@ -93,7 +93,16 @@ async fn newest_torrents_stay_first_across_duplicates_removal_and_restart() {
     assert_eq!(saved["prefs"], profile["prefs"]);
     migrated.api.session().stop().await;
     drop(migrated);
+    let mut stale = saved;
+    stale["torrentOrder"] =
+        serde_json::json!([stable[0], "missing", stable[0], stable[1], stable[2]]);
+    std::fs::write(
+        directory.join("profile.json"),
+        serde_json::to_vec(&stale).unwrap(),
+    )
+    .unwrap();
     let restarted = Core::new(directory, true).await.unwrap();
+    assert_eq!(restarted.profile.lock().await.torrent_order, stable);
     assert_eq!(order(&restarted).await, stable);
     restarted.api.session().stop().await;
 }
@@ -789,6 +798,8 @@ async fn watched_folder_retries_partial_files_and_ignores_old_files() {
     tokio::time::sleep(Duration::from_millis(750)).await;
     assert!(core.api.api_torrent_list().torrents.is_empty());
     let target = watch.join("copied.torrent");
+    std::fs::write(&target, b"").unwrap();
+    tokio::time::sleep(Duration::from_millis(750)).await;
     std::fs::write(&target, b"d4:info").unwrap();
     // Stay incomplete beyond the stability interval to exercise parse retry.
     tokio::time::sleep(Duration::from_millis(3250)).await;
@@ -875,6 +886,35 @@ async fn library_snapshot_retains_missing_metadata_and_repairs_original_entry() 
     let id = added["id"].as_u64().unwrap() as usize;
     let hash = added["details"]["info_hash"].as_str().unwrap();
     core.action(id, "pause").await.unwrap();
+    // Simulate a crash during playback, followed by loss of one torrent's metadata.
+    let other_source = root.path().join("other.mp4");
+    std::fs::write(&other_source, b"other video").unwrap();
+    let other = core
+        .create(
+            other_source.to_string_lossy().into(),
+            root.path().join("other.torrent").to_string_lossy().into(),
+            false,
+            String::new(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let other_id = other["id"].as_u64().unwrap() as usize;
+    core.api
+        .mgr_handle(other_id.into())
+        .unwrap()
+        .wait_until_initialized()
+        .await
+        .unwrap();
+    core.action(other_id, "pause").await.unwrap();
+    {
+        let mut state = core.profile.lock().await;
+        state.suspended_for_playback = vec![
+            hash.into(),
+            other["details"]["info_hash"].as_str().unwrap().into(),
+        ];
+        core.save(&state).await.unwrap();
+    }
     core.media.shutdown().await;
     core.api.session().stop().await;
     std::fs::remove_file(profile.join("engine").join(format!("{hash}.torrent"))).unwrap();
@@ -882,8 +922,21 @@ async fn library_snapshot_retains_missing_metadata_and_repairs_original_entry() 
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        matches!(
+            reopened.api.api_stats_v1(other_id.into()).unwrap().state,
+            librqbit::TorrentStatsState::Live
+        ),
+        "Missing metadata must not strand other automatically paused transfers"
+    );
+    reopened.start_playback(other_id, 0).await.unwrap();
     let snapshot = reopened.snapshot().await.unwrap();
-    let entry = &snapshot["torrents"][0];
+    let entry = snapshot["torrents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap();
     assert_eq!(entry["id"], id);
     assert_eq!(entry["name"], "movie.mp4");
     assert_eq!(entry["stats"]["metadata_missing"], true);
@@ -897,7 +950,12 @@ async fn library_snapshot_retains_missing_metadata_and_repairs_original_entry() 
     let h = reopened.api.session().get(id.into()).unwrap();
     h.wait_until_initialized().await.unwrap();
     let snapshot = reopened.snapshot().await.unwrap();
-    let entry = &snapshot["torrents"][0];
+    let entry = snapshot["torrents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap();
     assert_eq!(entry["id"], id);
     assert_eq!(entry["stats"]["metadata_missing"], false);
     assert_eq!(entry["stats"]["state"], "paused");

@@ -1,10 +1,11 @@
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { addressKind } from "./address";
 import { AppTabs } from "./app-tabs";
 import { Settings, Create } from "./settings";
 import { Button, Icon, Dialog } from "./ui";
@@ -29,6 +30,10 @@ const pickTorrent = () =>
     multiple: true,
     filters: [{ name: "Torrent", extensions: ["torrent"] }],
   });
+type YouTubeTransfer =
+  | { state: "downloading"; progress?: number }
+  | { state: "finished"; name: string };
+
 function App() {
   const [data, setData] = useState<Snapshot | null>(null),
     [page, setPage] = useState("home"),
@@ -47,6 +52,8 @@ function App() {
   const [posters, setPosters] = useState<Record<string, string>>({});
   const [selectPlaybackFile] = useState(() => createPlaybackSelection());
   const [completion, setCompletion] = useState<{ name: string } | null>(null);
+  const [youtubeTransfer, setYoutubeTransfer] = useState<YouTubeTransfer | null>(null);
+  const youtubeRunning = useRef(false);
   useEffect(() => {
     if (page !== "home") setSelection(null);
   }, [page]);
@@ -83,12 +90,38 @@ function App() {
   };
   const add = async (a: string) => {
     if (!a.trim()) return;
+    if (current.current.data?.youtubeDownload && addressKind(a) !== "torrent") {
+      setAddress(a.trim());
+      setAddDialogOpen(true);
+      return;
+    }
     setAddDialogOpen(false);
     setAddress("");
     await work("Adding torrent…", async () => {
       await invoke("add_torrent", { address: a });
       chime("add");
     });
+  };
+  const downloadYouTube = async (address: string) => {
+    if (youtubeRunning.current || !current.current.data?.youtubeDownload) return;
+    youtubeRunning.current = true;
+    setAddDialogOpen(false);
+    setAddress("");
+    setYoutubeTransfer({ state: "downloading" });
+    const progress = new Channel<number>();
+    progress.onmessage = (value) =>
+      setYoutubeTransfer((transfer) =>
+        transfer?.state === "downloading" ? { state: "downloading", progress: value } : transfer,
+      );
+    try {
+      const name = await invoke<string | null>("download_youtube", { address, progress });
+      setYoutubeTransfer(name ? { state: "finished", name } : null);
+    } catch (e) {
+      setYoutubeTransfer(null);
+      report(e);
+    } finally {
+      youtubeRunning.current = false;
+    }
   };
   const files = async () => {
     const paths = await pickTorrent();
@@ -192,9 +225,10 @@ function App() {
     );
     void Promise.all(cleanups)
       .then(() => invoke<string[]>("take_inputs"))
-      .then((inputs) => inputs.forEach((a) => void actions.current.add(a)));
+      .then((inputs) => inputs.forEach((a) => void actions.current.add(a)))
+      .catch(report);
     return () => {
-      cleanups.forEach((p) => void p.then((fn) => fn()));
+      cleanups.forEach((p) => void p.then((fn) => fn()).catch(report));
     };
   }, []);
   useEffect(() => {
@@ -251,15 +285,19 @@ function App() {
         invoke("export_torrent", { id: t.id, path }),
       );
   };
+  const search = query.trim().toLocaleLowerCase();
   const visible =
     data?.torrents.filter(
       (t) =>
         (filter === "all" ||
           status(t) === filter ||
           (filter === "downloading" && status(t) === "checking")) &&
-        t.name?.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+        (!search || (t.name || t.info_hash).toLocaleLowerCase().includes(search)),
     ) || [];
   const selectedTorrents = visible.filter((t) => selection?.has(t.id));
+  const kind = data?.youtubeDownload ? addressKind(address) : "torrent";
+  const invalidVideo = kind === "invalid-video";
+  const videoBusy = kind === "video" && youtubeTransfer?.state === "downloading";
   const allVisibleSelected = visible.length > 0 && selectedTorrents.length === visible.length;
   const canDeleteData = remove?.every((t) => !t.stats?.metadata_missing) ?? false;
   const clearSelection = () => setSelection((current) => current && new Set());
@@ -322,6 +360,33 @@ function App() {
             ×
           </button>
         </div>
+      )}
+      {page !== "player" && youtubeTransfer &&
+        (youtubeTransfer.state === "downloading" || data?.youtubeDownload) && (
+        <section className="youtube-transfer" aria-label="YouTube download">
+          {youtubeTransfer.state === "downloading" ? (
+            <>
+              <span role="status">Downloading from YouTube…</span>
+              <progress aria-label="YouTube download progress" max={100} value={youtubeTransfer.progress} />
+              <Button onClick={() => void invoke("cancel_youtube_download").catch(report)}>
+                Cancel
+              </Button>
+            </>
+          ) : (
+            <>
+              <span role="status"><FullName name={youtubeTransfer.name} /></span>
+              {data?.tools.vlc && (
+                <Button icon="play_arrow" onClick={() => void invoke("show_youtube_download", { reveal: false }).catch(report)}>
+                  Open in VLC
+                </Button>
+              )}
+              <Button onClick={() => void invoke("show_youtube_download", { reveal: true }).catch(report)}>
+                Show in Finder
+              </Button>
+              <Button icon="close" aria-label="Dismiss YouTube download" onClick={() => setYoutubeTransfer(null)} />
+            </>
+          )}
+        </section>
       )}
       {busy && (
         <div className="activity" role="status">
@@ -775,22 +840,35 @@ function App() {
         ) : null}
       </main>
       {addDialogOpen && (
-        <Dialog title="Open torrent address" close={() => setAddDialogOpen(false)}>
-          <p>Paste a magnet link, torrent URL or info hash.</p>
+        <Dialog title={data?.youtubeDownload ? "Open address" : "Open torrent address"} close={() => setAddDialogOpen(false)}>
+          <p>{data?.youtubeDownload
+            ? "Paste a magnet link, torrent URL, info hash or YouTube video link."
+            : "Paste a magnet link, torrent URL or info hash."}</p>
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void add(address);
+              if (invalidVideo || videoBusy) return;
+              if (kind === "video") void downloadYouTube(address);
+              else void add(address);
             }}
           >
             <input
               className="text-input"
-              aria-label="Torrent address"
+              aria-label={data?.youtubeDownload ? "Link or info hash" : "Torrent address"}
+              aria-invalid={invalidVideo}
+              aria-describedby={invalidVideo || videoBusy ? "address-hint" : undefined}
               placeholder="magnet:?xt=urn:btih:…"
               autoFocus
               value={address}
               onChange={(e) => setAddress(e.target.value)}
             />
+            {(invalidVideo || videoBusy) && (
+              <p id="address-hint" role="status">
+                {invalidVideo
+                  ? "Enter an HTTPS link to a single YouTube video or Short."
+                  : "Wait for the current video download to finish or cancel it in the library."}
+              </p>
+            )}
             <div className="dialog-actions">
               <Button
                 type="button"
@@ -802,9 +880,9 @@ function App() {
               <Button
                 type="submit"
                 className="shelf-primary"
-                disabled={!address.trim()}
+                disabled={!address.trim() || invalidVideo || videoBusy}
               >
-                Add torrent
+                {kind !== "torrent" ? "Download video" : "Add torrent"}
               </Button>
             </div>
           </form>

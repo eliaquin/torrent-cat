@@ -43,6 +43,7 @@ export type Snapshot = {
     ffprobe: boolean;
   };
   downloadPathExists: boolean;
+  youtubeDownload?: boolean;
   version: string;
 };
 export type Playing = { id: number; index: number; hash: string; name: string };

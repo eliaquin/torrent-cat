@@ -19,7 +19,7 @@ pub fn tools() -> Value {
     json!({
         "ffmpeg": tool("ffmpeg").is_some(),
         "ffprobe": tool("ffprobe").is_some(),
-        "vlc": Path::new("/Applications/VLC.app/Contents/MacOS/lib/libvlc.dylib").is_file(),
+        "vlc": Path::new(crate::native::VLC_ROOT).join("lib/libvlc.dylib").is_file(),
     })
 }
 async fn run(name: &str, args: Vec<String>, seconds: u64) -> Result<Vec<u8>> {
@@ -190,17 +190,14 @@ pub async fn subtitle(core: &Core, path: String) -> Result<String> {
     if !matches!(ext.as_str(), "srt" | "vtt") {
         bail!("Choose an SRT or WebVTT subtitle file");
     }
-    if tokio::fs::metadata(&p).await?.len() > 16 * 1024 * 1024 {
-        bail!("Subtitle file is too large");
-    }
-    let bytes = tokio::fs::read(p).await?;
+    let bytes = crate::core::read_regular_file(&p, 16 * 1024 * 1024, "Subtitle file").await?;
     let text = if bytes.starts_with(&[255, 254]) {
         encoding_rs::UTF_16LE.decode(&bytes[2..]).0.into_owned()
     } else if bytes.starts_with(&[254, 255]) {
         encoding_rs::UTF_16BE.decode(&bytes[2..]).0.into_owned()
     } else {
-        String::from_utf8(bytes.clone())
-            .unwrap_or_else(|_| encoding_rs::WINDOWS_1252.decode(&bytes).0.into_owned())
+        String::from_utf8(bytes)
+            .unwrap_or_else(|e| encoding_rs::WINDOWS_1252.decode(e.as_bytes()).0.into_owned())
     };
     let text = if ext == "srt" {
         srt_to_vtt(&text)

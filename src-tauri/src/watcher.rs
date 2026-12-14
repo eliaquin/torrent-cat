@@ -33,18 +33,18 @@ pub(crate) async fn run(core: Arc<Core>, report: impl Fn(String) + Send + 'stati
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PathBuf>(256);
     let mut watcher =
         match notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
-            if let Ok(event) = event {
-                if matches!(
+            if let Ok(event) = event
+                && matches!(
                     event.kind,
                     notify::EventKind::Create(_) | notify::EventKind::Modify(_)
-                ) {
-                    for path in event.paths {
-                        if path
-                            .extension()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("torrent"))
-                        {
-                            let _ = tx.try_send(path);
-                        }
+                )
+            {
+                for path in event.paths {
+                    if path
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("torrent"))
+                    {
+                        let _ = tx.try_send(path);
                     }
                 }
             }
@@ -86,17 +86,19 @@ pub(crate) async fn run(core: Arc<Core>, report: impl Fn(String) + Send + 'stati
                 }
                 for path in pending.keys().cloned().collect::<Vec<_>>() {
                     let metadata = match tokio::fs::metadata(&path).await {
-                        Ok(metadata) if metadata.is_file() => metadata,
+                        // Empty placeholders get a new modify event when bytes arrive.
+                        // Keeping them forever would exhaust the pending queue.
+                        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => metadata,
                         _ => { pending.remove(&path); continue; }
                     };
                     let stamp = Stamp(metadata.len(), metadata.modified().ok());
                     if completed.get(&path) == Some(&stamp) { pending.remove(&path); continue; }
                     let item = pending.get_mut(&path).unwrap();
                     if item.stamp.as_ref() != Some(&stamp) {
-                        item.stamp = Some(stamp.clone()); item.changed = Instant::now(); item.failures = 0;
+                        item.stamp = Some(stamp.clone()); item.changed = Instant::now(); item.failures = 0; item.retry_after = item.changed;
                         continue;
                     }
-                    if stamp.0 == 0 || item.changed.elapsed() < Duration::from_secs(2) || Instant::now() < item.retry_after { continue; }
+                    if item.changed.elapsed() < Duration::from_secs(2) || Instant::now() < item.retry_after { continue; }
                     match core.add(path.to_string_lossy().into(), None, false, false).await {
                         Ok(_) => {
                             if completed.len() >= 1024 { completed.clear(); }

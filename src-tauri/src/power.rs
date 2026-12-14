@@ -18,10 +18,10 @@ impl PlaybackPower {
 
     pub fn acquire(&mut self) -> io::Result<()> {
         self.ensure_open()?;
-        if let Some(child) = self.child.as_mut() {
-            if child.try_wait()?.is_none() {
-                return Ok(());
-            }
+        if let Some(child) = self.child.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            return Ok(());
         }
         self.child = Some(inhibit_until_exit(std::process::id())?);
         Ok(())

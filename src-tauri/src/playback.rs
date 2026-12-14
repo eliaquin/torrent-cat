@@ -28,23 +28,22 @@ impl Core {
         let list = self
             .api
             .api_torrent_list_ext(ApiTorrentListOpts { with_stats: true });
-        for torrent in list.torrents {
-            let Some(other) = torrent.id.filter(|other| *other != id) else {
-                continue;
-            };
-            if !torrent.stats.is_some_and(|stats| {
-                matches!(stats.state, TorrentStatsState::Live) && !stats.finished
-            }) {
-                continue;
-            }
-            // Journal before changing engine state. A crash after this write is
-            // safe: startup resumes only entries that are actually paused.
-            let mut profile = self.profile.lock().await;
-            let mut next = profile.clone();
-            next.suspended_for_playback.push(torrent.info_hash);
-            self.save(&next).await?;
-            *profile = next;
-            drop(profile);
+        let targets: Vec<_> = list
+            .torrents
+            .into_iter()
+            .filter_map(|torrent| {
+                let other = torrent.id.filter(|other| *other != id)?;
+                let stats = torrent.stats?;
+                (matches!(stats.state, TorrentStatsState::Live) && !stats.finished)
+                    .then_some((other, torrent.info_hash))
+            })
+            .collect();
+
+        // Persist the whole batch before the first pause. On restart, live
+        // entries are harmless and only paused transfers need resuming.
+        self.save_playback_journal(targets.iter().map(|(_, hash)| hash.clone()).collect())
+            .await?;
+        for (other, _) in targets {
             if let Err(error) = self
                 .api
                 .api_torrent_action_pause(TorrentIdOrHash::Id(other))
@@ -62,27 +61,54 @@ impl Core {
         self.restore_playback_locked().await
     }
 
-    async fn restore_playback_locked(&self) -> Result<()> {
-        let hashes = self.profile.lock().await.suspended_for_playback.clone();
-        for hash in hashes {
-            let list = self.api.api_torrent_list();
-            if let Some(id) = list
-                .torrents
-                .into_iter()
-                .find(|t| t.info_hash == hash)
-                .and_then(|t| t.id)
-            {
-                let handle = self.api.mgr_handle(TorrentIdOrHash::Id(id))?;
-                handle.wait_until_initialized().await?;
-                if matches!(handle.stats().state, TorrentStatsState::Paused) {
-                    self.api.session().unpause(&handle).await?;
-                }
-            }
-            let mut profile = self.profile.lock().await;
+    // Callers hold playback_transition. Merge into the latest profile so
+    // concurrent preference and position updates are preserved.
+    async fn save_playback_journal(&self, hashes: Vec<String>) -> Result<()> {
+        let mut profile = self.profile.lock().await;
+        if profile.suspended_for_playback != hashes {
             let mut next = profile.clone();
-            next.suspended_for_playback.retain(|h| h != &hash);
+            next.suspended_for_playback = hashes;
             self.save(&next).await?;
             *profile = next;
+        }
+        Ok(())
+    }
+
+    async fn restore_playback_locked(&self) -> Result<()> {
+        let hashes = self.profile.lock().await.suspended_for_playback.clone();
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let ids: std::collections::HashMap<_, _> = self
+            .api
+            .api_torrent_list()
+            .torrents
+            .into_iter()
+            .filter_map(|t| Some((t.info_hash, t.id?)))
+            .collect();
+        let mut retry = Vec::new();
+        let mut first_error = None;
+        for hash in hashes {
+            let Some(&id) = ids.get(&hash) else { continue };
+            if let Err(error) = self.restore_transfer(id).await {
+                retry.push(hash);
+                first_error.get_or_insert(error);
+            }
+        }
+        self.save_playback_journal(retry).await?;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn restore_transfer(&self, id: usize) -> Result<()> {
+        let handle = self.api.mgr_handle(TorrentIdOrHash::Id(id))?;
+        // A missing-metadata entry needs explicit repair and stays paused
+        // after repair. It must not prevent playback of unrelated files.
+        if handle.metadata.load().is_none() {
+            return Ok(());
+        }
+        handle.wait_until_initialized().await?;
+        if matches!(handle.stats().state, TorrentStatsState::Paused) {
+            self.api.session().unpause(&handle).await?;
         }
         Ok(())
     }

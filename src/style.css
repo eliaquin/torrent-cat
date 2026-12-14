@@ -793,6 +793,16 @@ a {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+.notice > span {
+  max-height: 25vh;
+  overflow-y: auto;
+  min-width: 0;
+}
+.view-player > .notice {
+  position: absolute;
+  inset: 38px 0 auto;
+  z-index: 4;
+}
 .notice > button,
 .dialog-heading > button {
   border: 0;
@@ -813,6 +823,24 @@ a {
   border-radius: 8px;
   padding: 10px 15px;
   box-shadow: 0 4px 20px #0004;
+}
+.youtube-transfer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--shelf-border);
+  background: var(--shelf-surface);
+}
+.youtube-transfer > span {
+  flex: 1;
+  min-width: 140px;
+  overflow-wrap: anywhere;
+}
+.youtube-transfer progress {
+  width: min(180px, 40vw);
+  accent-color: var(--shelf-accent);
 }
 .spinner {
   display: inline-block;

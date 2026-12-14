@@ -7,7 +7,7 @@ use librqbit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -75,6 +75,9 @@ impl Core {
             },
             Err(e) => return Err(e.into()),
         };
+        let cache_root = directory.clone();
+        let downloads = PathBuf::from(&profile.prefs.download_path);
+        tokio::task::spawn_blocking(move || crate::cache::clean(&cache_root, &downloads)).await?;
         let mut opts = SessionOptions {
             persistence: Some(SessionPersistenceConfig::Json {
                 folder: Some(directory.join("engine")),
@@ -89,7 +92,7 @@ impl Core {
                 enable_upnp_port_forwarding: !offline,
                 ..Default::default()
             }),
-            client_name_and_version: Some("TorrentCat/0.1.0".into()),
+            client_name_and_version: Some(concat!("TorrentCat/", env!("CARGO_PKG_VERSION")).into()),
             ..Default::default()
         };
         if offline {
@@ -123,6 +126,18 @@ impl Core {
     pub async fn save(&self, profile: &Profile) -> Result<()> {
         atomic_json(&self.directory.join("profile.json"), profile).await
     }
+    pub async fn save_position(&self, key: String, position: f64) -> Result<()> {
+        anyhow::ensure!(position.is_finite() && position >= 0.0, "Invalid position");
+        let mut profile = self.profile.lock().await;
+        if profile.positions.get(&key) == Some(&position) {
+            return Ok(());
+        }
+        let mut next = profile.clone();
+        next.positions.insert(key, position);
+        self.save(&next).await?;
+        *profile = next;
+        Ok(())
+    }
     async fn initialize_torrent_order(&self) -> Result<()> {
         let mut torrents = self.api.api_torrent_list().torrents;
         // Older profiles have no insertion history. Seed a stable order from
@@ -130,11 +145,13 @@ impl Core {
         torrents.sort_by_key(|t| std::cmp::Reverse(t.id));
         let mut profile = self.profile.lock().await;
         let mut next = profile.clone();
+        let mut unranked: HashSet<_> = torrents.iter().map(|t| t.info_hash.as_str()).collect();
+        // Removing each known hash once also discards stale and duplicate entries.
         next.torrent_order
-            .retain(|hash| torrents.iter().any(|t| &t.info_hash == hash));
+            .retain(|hash| unranked.remove(hash.as_str()));
         let missing: Vec<_> = torrents
             .iter()
-            .filter(|t| !next.torrent_order.contains(&t.info_hash))
+            .filter(|t| unranked.contains(t.info_hash.as_str()))
             .map(|t| t.info_hash.clone())
             .collect();
         next.torrent_order.splice(0..0, missing);
@@ -159,10 +176,10 @@ impl Core {
             .api
             .api_torrent_list_ext(ApiTorrentListOpts { with_stats: true });
         for torrent in &mut list.torrents {
-            if let Some(id) = torrent.id {
-                if let Ok(details) = self.api.api_torrent_details(TorrentIdOrHash::Id(id)) {
-                    torrent.files = details.files;
-                }
+            if let Some(id) = torrent.id
+                && let Ok(details) = self.api.api_torrent_details(TorrentIdOrHash::Id(id))
+            {
+                torrent.files = details.files;
             }
         }
         let profile = self.profile.lock().await.clone();
@@ -180,9 +197,14 @@ impl Core {
                 .then_with(|| b.id.cmp(&a.id))
                 .then_with(|| a.info_hash.cmp(&b.info_hash))
         });
-        Ok(
-            json!({"torrents":list.torrents,"profile":profile,"tools":crate::jobs::tools(),"downloadPathExists":Path::new(&profile.prefs.download_path).is_dir(),"version":"0.1.0"}),
-        )
+        Ok(json!({
+            "torrents": list.torrents,
+            "profile": profile,
+            "tools": crate::jobs::tools(),
+            "youtubeDownload": crate::youtube::enabled(&self.directory),
+            "downloadPathExists": Path::new(&profile.prefs.download_path).is_dir(),
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
     }
     pub async fn add(
         &self,
@@ -401,6 +423,10 @@ impl Core {
 }
 
 async fn read_torrent_metadata(path: &Path) -> Result<Vec<u8>> {
+    read_regular_file(path, 32 * 1024 * 1024, "Torrent metadata").await
+}
+
+pub(crate) async fn read_regular_file(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
@@ -408,39 +434,42 @@ async fn read_torrent_metadata(path: &Path) -> Result<Vec<u8>> {
     options.custom_flags(libc::O_NONBLOCK);
     let file = options.open(path).await?;
     let meta = file.metadata().await?;
-    anyhow::ensure!(meta.is_file(), "Torrent metadata must be a regular file");
-    anyhow::ensure!(
-        meta.len() <= 32 * 1024 * 1024,
-        "Torrent metadata is too large"
-    );
+    anyhow::ensure!(meta.is_file(), "{label} must be a regular file");
+    anyhow::ensure!(meta.len() <= limit, "{label} is too large");
+    // A file may grow after the metadata check. Bound the read on the same handle.
     let mut bytes = Vec::new();
-    file.take(32 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    anyhow::ensure!(
-        bytes.len() <= 32 * 1024 * 1024,
-        "Torrent metadata is too large"
-    );
+    file.take(limit + 1).read_to_end(&mut bytes).await?;
+    anyhow::ensure!(bytes.len() as u64 <= limit, "{label} is too large");
     Ok(bytes)
 }
 
-pub async fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
+async fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut f = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .await?;
-    f.write_all(&bytes).await?;
-    f.sync_all().await?;
-    drop(f);
-    if path.exists() {
-        tokio::fs::copy(path, path.with_extension("json.bak")).await?;
-    }
-    tokio::fs::rename(temp, path).await?;
-    Ok(())
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+        let dir = path.parent().context("Missing profile directory")?;
+        let mut next = NamedTempFile::new_in(dir)?;
+        next.write_all(&bytes)?;
+        next.as_file().sync_all()?;
+
+        // Publish each complete file by rename. A failed copy must leave the
+        // previous backup intact, and all unpublished files are removed on drop.
+        match std::fs::File::open(&path) {
+            Ok(mut previous) => {
+                let mut backup = NamedTempFile::new_in(dir)?;
+                std::io::copy(&mut previous, &mut backup)?;
+                backup.as_file().sync_all()?;
+                backup.persist(path.with_extension("json.bak"))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        next.persist(path)?;
+        Ok(())
+    })
+    .await?
 }
 pub fn normalize_address(value: &str) -> Result<String> {
     let mut s = value.trim().to_owned();
@@ -497,6 +526,39 @@ mod tests {
             assert!(normalize_address(s).is_err());
         }
     }
+    #[tokio::test]
+    async fn bounded_file_reads_reject_directories_and_oversized_files() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("test.srt");
+        std::fs::write(&path, b"1234").unwrap();
+        assert_eq!(
+            read_regular_file(&path, 4, "Subtitle").await.unwrap(),
+            b"1234"
+        );
+        assert!(read_regular_file(&path, 3, "Subtitle").await.is_err());
+        assert!(read_regular_file(d.path(), 4, "Subtitle").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_position_save_preserves_profile_and_leaves_no_temporary_files() {
+        let d = tempfile::tempdir().unwrap();
+        let core = Core::new(d.path().into(), true).await.unwrap();
+        core.save_position("movie:0".into(), 10.0).await.unwrap();
+        let path = d.path().join("profile.json");
+        let before = std::fs::read(&path).unwrap();
+        // Force the backup rename to fail even when tests run as root.
+        std::fs::create_dir(path.with_extension("json.bak")).unwrap();
+        let count = || std::fs::read_dir(d.path()).unwrap().count();
+        let expected = count();
+        core.save_position("movie:0".into(), 10.0).await.unwrap();
+        assert!(core.save_position("movie:0".into(), 20.0).await.is_err());
+        assert_eq!(core.profile.lock().await.positions["movie:0"], 10.0);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert_eq!(count(), expected);
+        core.media.shutdown().await;
+        core.api.session().stop().await;
+    }
+
     #[tokio::test]
     async fn atomic_profile_backup() {
         let d = tempfile::tempdir().unwrap();

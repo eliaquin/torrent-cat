@@ -372,8 +372,7 @@ async fn transfer_accounting(udp: bool) {
     let resumed = tracker
         .records()
         .into_iter()
-        .filter(|r| r.event() == "started")
-        .last()
+        .rfind(|r| r.event() == "started")
         .unwrap();
     assert_eq!(
         resumed.number("downloaded"),
