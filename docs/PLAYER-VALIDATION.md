@@ -44,7 +44,6 @@ Test fixtures and profiles are local, ignored files and are not included in the 
 Run the AppKit regression with VLC 3 installed and a local video fixture:
 
 ```sh
-VLC_PLUGIN_PATH=/Applications/VLC.app/Contents/MacOS/plugins \
 TORRENTCAT_TEST_VLC_MEDIA=/path/to/test-video.mp4 \
 cargo test --locked --manifest-path src-tauri/Cargo.toml --test window_resize
 ```

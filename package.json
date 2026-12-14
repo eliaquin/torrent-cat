@@ -17,6 +17,7 @@
     "test": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:player": "node --experimental-strip-types --test tests/player-controls.test.mjs",
     "test:library": "node --experimental-strip-types --test tests/library.test.mjs",
+    "verify": "npm run build && npm run test:player && npm run test:library && cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings && npm test -- --locked",
     "check": "tsc --noEmit && cargo check --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {

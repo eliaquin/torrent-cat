@@ -39,6 +39,16 @@ Currently tested on Apple Silicon. No prebuilt releases are available. Linux and
 - **VLC 3:** install at `/Applications/VLC.app`, matching your Mac's architecture, for broader codec support.
 - **FFmpeg and FFprobe:** enable thumbnails, media metadata, audio conversion and embedded text-subtitle extraction. Executables are detected in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`.
 
+### Optional video downloads
+
+The address dialog can download individual YouTube videos when enabled locally. Use only videos you have permission to download. Install FFmpeg, Node.js and yt-dlp separately. Place a `youtube-download.json` file in your app profile with absolute paths to those trusted executables, for example on Apple Silicon:
+
+```json
+{"executable":"/opt/homebrew/bin/yt-dlp","node":"/opt/homebrew/bin/node"}
+```
+
+This setting is specific to the profile. Remove the file to disable new video downloads. The app accepts HTTPS watch, Shorts and youtu.be links. It saves completed videos in the selected downloads folder and avoids overwriting existing files.
+
 ## App data
 
 Preferences, playback positions, torrent state and media caches are stored in:
@@ -47,7 +57,7 @@ Preferences, playback positions, torrent state and media caches are stored in:
 ~/Library/Application Support/com.eliaquin.torrentcat.next/
 ```
 
-Downloads use the folder selected in Preferences. Generated media caches currently require manual cleanup.
+Downloads use the folder selected in Preferences. At startup TorrentCat removes generated subtitles and unfinished conversions older than 24 hours, and posters and converted media older than 30 days. If the remaining cache exceeds 5 GiB it removes the oldest generated files first. The cleanup skips symbolic links, unrecognized filenames and the configured download directory.
 
 The last selected media file for each torrent is stored separately in the app webview's local storage. If that storage is unavailable, the selection is remembered for the current app session.
 
@@ -63,6 +73,7 @@ The last selected media file for each torrent is stored separately in the app we
 ## Development
 
 ```sh
+npm run verify  # Production frontend build, frontend tests, strict Clippy and Rust tests
 npm run check   # TypeScript and Rust checks
 npm test        # Rust unit and integration tests
 npm run test:player # Player control visibility tests
@@ -70,9 +81,27 @@ npm run test:library # Library previews and last played file selection tests
 npm run build  # Frontend production build
 ```
 
-The default tests use temporary files and loopback peers. Media conversion tests require FFmpeg. See [validation notes](docs/LOCAL-VALIDATION.md) for recorded results.
+The default tests use temporary files and loopback peers. To include the optional embedded VLC reopen test, set `TORRENTCAT_TEST_VLC_MEDIA` to the path of a local video before running `npm run verify`. Media conversion tests require FFmpeg. See [validation notes](docs/LOCAL-VALIDATION.md) for recorded results.
 
 Set `TORRENTCAT_PROFILE` to a separate profile directory for development. `TORRENTCAT_OFFLINE=1` disables peer discovery and trackers and restricts peer connections to loopback.
+
+### Additional checks
+
+GitHub Actions runs the checks, dependency audits and macOS bundle build on pushes and pull requests. The public network checks and load test are opt-in. Use temporary output and only public material you are allowed to download.
+
+```sh
+cargo audit --file src-tauri/Cargo.lock
+cargo test --locked --release --manifest-path src-tauri/Cargo.toml --test transfer_load -- --ignored --nocapture
+```
+
+The load test runs a seeder and downloader in a single process, verifies four concurrent 32 MiB transfers on loopback, and reports process CPU (100% is one core), peak resident memory and disk space allocated to downloads. The sender is rate-limited to 16 MiB/s with an initial burst.
+
+For a live test, set `TORRENTCAT_SMOKE_TORRENT_URL` to an official public torrent URL for `public_swarm_download_smoke`. For `download_video_smoke`, set `TORRENTCAT_TEST_VIDEO_PROFILE` to the directory containing the local configuration and `TORRENTCAT_TEST_VIDEO_URL` to a short public video. The video test also requires FFprobe. Run either test by name:
+
+```sh
+cargo test --locked --manifest-path src-tauri/Cargo.toml --bin torrent-cat public_swarm_download_smoke -- --ignored --nocapture
+cargo test --locked --manifest-path src-tauri/Cargo.toml --bin torrent-cat download_video_smoke -- --ignored --nocapture
+```
 
 ## License and contributions
 
