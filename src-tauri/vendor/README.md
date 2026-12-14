@@ -6,6 +6,15 @@ upstream [ikatson/rqbit](https://github.com/ikatson/rqbit) commit
 All retain their Apache-2.0 license; see `LICENSE-APACHE` in each directory.
 The application uses these copies through `[patch.crates-io]`.
 
+The separately versioned [librqbit-utp](https://github.com/ikatson/librqbit-utp)
+0.7.0 comes from crates.io, commit `c26f57b2debbe35ed0ace1ad419de529f7a5bf95`,
+archive SHA-256 `4f3bfdc73944bc76cab24d5690a98816770040a654c449edf5ff2b9ba22626aa`.
+It retains the upstream Apache-2.0 notice. Its manifest requires ringbuf 0.5.2
+or newer within 0.5 for [RUSTSEC-2026-0293](https://rustsec.org/advisories/RUSTSEC-2026-0293.html).
+It omits example targets and release profiles. The Cubic implementation uses
+the primitive f64 infinity constant. Remove this override when upstream
+supports a patched ringbuf version.
+
 TorrentCat modifications:
 
 - Confine file creation, reuse and deletion to an open directory capability using
