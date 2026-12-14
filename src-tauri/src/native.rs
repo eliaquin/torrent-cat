@@ -1,6 +1,7 @@
-//! VLC and Cocoa operations run on the main thread. The VLC instance lives until
-//! app shutdown, and each video owns its player and Cocoa surface.
+//! Serialize VLC operations off the UI thread. Only Cocoa view operations
+//! run on the main thread, which must stay available to VLC's video output.
 use anyhow::{Context, Result, bail};
+use dispatch2::{DispatchQueue, DispatchRetained, run_on_main};
 use libloading::Library;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 pub const VLC_ROOT: &str = "/Applications/VLC.app/Contents/MacOS";
@@ -17,6 +18,20 @@ pub const VLC_ROOT: &str = "/Applications/VLC.app/Contents/MacOS";
 static VLC: Mutex<Vlc> = Mutex::new(Vlc::Uninitialized);
 static PLAYER: Mutex<Option<Player>> = Mutex::new(None);
 static WINDOW_FIT: Mutex<Option<WindowConstraints>> = Mutex::new(None);
+
+// VLC 3 stop() joins the input thread, whose video output can synchronously
+// dispatch to AppKit. Never wait on this queue or lock PLAYER on the main thread.
+pub fn enqueue<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<T> {
+    static QUEUE: LazyLock<DispatchRetained<DispatchQueue>> =
+        LazyLock::new(|| DispatchQueue::new("com.eliaquin.torrentcat.vlc", None));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    QUEUE.exec_async(move || {
+        let _ = tx.send(objc2::rc::autoreleasepool(|_| work()));
+    });
+    rx
+}
 
 #[derive(Clone, Copy)]
 struct WindowConstraints {
@@ -311,7 +326,7 @@ impl Drop for VlcInstance {
 }
 
 pub fn open(
-    host: usize,
+    host: impl FnOnce() -> Result<usize> + Send,
     url: String,
     r: Rect,
     position: f64,
@@ -349,24 +364,26 @@ pub fn open(
             bail!("VLC could not create a player");
         }
         state.player = player as usize;
-        let host = host as *mut AnyObject;
-        let view: *mut AnyObject = msg_send![class!(NSView), alloc];
-        let view: *mut AnyObject = msg_send![view,initWithFrame:frame(host,r)];
-        // Keep the transparent WKWebView above the video. Its DOM owns input and
-        // overlays, including fullscreen controls over VLC and its letterboxing.
-        let _: () = msg_send![view, setWantsLayer: true];
-        let layer: *mut AnyObject = msg_send![view, layer];
-        let black: *mut AnyObject = msg_send![class!(NSColor), blackColor];
-        let color: *const c_void = msg_send![black, CGColor];
-        let _: () = msg_send![layer, setBackgroundColor: color];
-        let _: () = msg_send![host, addSubview: view, positioned: -1isize, relativeTo: std::ptr::null::<AnyObject>()];
-        state.view = view as usize;
+        state.view = run_on_main(move |_| -> Result<usize> {
+            // Resolve the host here in case the window closed while queued.
+            let host = host()? as *mut AnyObject;
+            let view: *mut AnyObject = msg_send![class!(NSView), alloc];
+            let view: *mut AnyObject = msg_send![view,initWithFrame:frame(host,r)];
+            // Keep the transparent WKWebView above the video for DOM controls.
+            let _: () = msg_send![view, setWantsLayer: true];
+            let layer: *mut AnyObject = msg_send![view, layer];
+            let black: *mut AnyObject = msg_send![class!(NSColor), blackColor];
+            let color: *const c_void = msg_send![black, CGColor];
+            let _: () = msg_send![layer, setBackgroundColor: color];
+            let _: () = msg_send![host, addSubview: view, positioned: -1isize, relativeTo: std::ptr::null::<AnyObject>()];
+            Ok(view as usize)
+        })?;
         call!(
             state,
             "libvlc_media_player_set_nsobject",
             unsafe extern "C" fn(*mut c_void, *mut c_void),
             player,
-            view.cast()
+            state.view as _
         );
         call!(
             state,
@@ -553,8 +570,7 @@ impl Player {
 }
 impl Drop for Player {
     fn drop(&mut self) {
-        // Player is created and dropped only on the main thread. Cleanup must
-        // continue even if a symbol is unexpectedly unavailable.
+        // Keep the Cocoa surface alive until VLC has finished with it.
         unsafe {
             for (symbol, ptr) in [
                 (b"libvlc_media_player_stop\0".as_slice(), self.player),
@@ -567,9 +583,12 @@ impl Drop for Player {
                 }
             }
             if self.view != 0 {
-                let view = self.view as *mut AnyObject;
-                let _: () = msg_send![view, removeFromSuperview];
-                let _: () = msg_send![view, release];
+                let view = self.view;
+                run_on_main(move |_| {
+                    let view = view as *mut AnyObject;
+                    let _: () = msg_send![view, removeFromSuperview];
+                    let _: () = msg_send![view, release];
+                });
             }
         }
     }
@@ -594,13 +613,16 @@ pub fn vlc_instance_for_test() -> Option<usize> {
         _ => None,
     }
 }
-pub fn resize(host: usize, r: Rect) -> Result<Value> {
-    let guard = PLAYER.lock().unwrap();
-    if let Some(s) = guard.as_ref() {
-        unsafe {
-            let v = s.view as *mut AnyObject;
-            let _: () = msg_send![v,setFrame:frame(host as _,r)];
-        }
+pub fn resize(r: Rect) -> Result<Value> {
+    let view = PLAYER.lock().unwrap().as_ref().map(|s| s.view);
+    if let Some(view) = view {
+        run_on_main(move |_| unsafe {
+            let v = view as *mut AnyObject;
+            let host: *mut AnyObject = msg_send![v, superview];
+            if !host.is_null() {
+                let _: () = msg_send![v,setFrame:frame(host,r)];
+            }
+        });
     }
     Ok(json!({}))
 }

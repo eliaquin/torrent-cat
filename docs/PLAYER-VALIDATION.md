@@ -50,6 +50,12 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --test window_resize
 
 It plays the fixture twice, checks that closing playback tears down the active player while preserving the VLC instance, then verifies that application shutdown releases the instance and rejects a late open.
 
+## Rapid VLC seeking while downloading — 2026-12-14
+
+- `npm run test:player` checks that a burst of 101 changes sends only its final destination, stale status responses are ignored, and leaving playback cancels a queued seek.
+- The AppKit test above now forces the missing-piece restart path five times per playback. Use a seekable video of at least a few seconds. The test keeps the main run loop active while waiting for each VLC operation and checks that playback advances after the last seek.
+- An additional offline check used a generated H.264/AAC MP4 in a local torrent with bytes from 45% to 70% missing. Five seeks into the gap followed by seeks back to available video released the pending readers and resumed playback. Closing VLC during another pending read also completed.
+
 ## Video recovery after buffering — 2026-12-10
 
 - Play a partially downloaded HEVC/AAC MKV with embedded VLC on macOS. Hold back pieces until playback stalls, then allow the pieces to arrive. If audio and video decoding advance while the picture stays frozen, VLC should seek once to the current position and resume displaying frames.

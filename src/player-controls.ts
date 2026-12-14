@@ -1,5 +1,48 @@
 export const CONTROL_IDLE_MS = 2000;
 
+export function createNativeSeekHandler(apply: (position: number) => Promise<void>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let target: number | undefined;
+  let busy = false;
+  let revision = 0;
+
+  // An unavailable torrent piece can turn a seek into a full VLC restart.
+  // Keep only the latest destination while the previous restart finishes.
+  const flush = async () => {
+    if (busy || timer !== undefined || target === undefined) return;
+    const position = target;
+    target = undefined;
+    busy = true;
+    try {
+      await apply(position);
+    } finally {
+      busy = false;
+      if (target !== undefined) void flush();
+    }
+  };
+  return {
+    seek(position: number) {
+      revision++;
+      target = position;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        void flush();
+      }, 120);
+    },
+    // A status request started before a drag can finish after the seek.
+    get statusToken() {
+      return busy || target !== undefined ? undefined : revision;
+    },
+    cancel() {
+      clearTimeout(timer);
+      timer = undefined;
+      target = undefined;
+      revision++;
+    },
+  };
+}
+
 export async function handlePlayerEscape(actions: {
   fullscreen: boolean;
   isFullscreen: () => Promise<boolean>;

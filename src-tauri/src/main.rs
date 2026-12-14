@@ -281,18 +281,8 @@ async fn open_vlc_download() -> Cmd<()> {
     }
     Ok(())
 }
-async fn on_main<F>(window: tauri::WebviewWindow, action: F) -> Cmd<Value>
-where
-    F: FnOnce(usize) -> anyhow::Result<Value> + Send + 'static,
-{
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let host = window.ns_view().map_err(err)? as usize;
-    window
-        .run_on_main_thread(move || {
-            let _ = tx.send(action(host).map_err(err));
-        })
-        .map_err(err)?;
-    rx.await.map_err(err)?
+async fn on_player(action: impl FnOnce() -> anyhow::Result<Value> + Send + 'static) -> Cmd<Value> {
+    native::enqueue(action).await.map_err(err)?.map_err(err)
 }
 #[tauri::command]
 async fn native_open(
@@ -303,40 +293,50 @@ async fn native_open(
     position: f64,
 ) -> Cmd<Value> {
     let piece_wait = s.core.media.piece_wait(&url).await.ok_or("Media session expired")?;
-    on_main(window, move |host| {
-        native::open(host, url, rect, position, move || piece_wait.is_waiting())
+    on_player(move || {
+        native::open(
+            move || Ok(window.ns_view()? as usize),
+            url, rect, position, move || piece_wait.is_waiting(),
+        )
     })
     .await
 }
 #[tauri::command]
 async fn native_subtitle(
-    window: tauri::WebviewWindow,
     s: tauri::State<'_, AppState>,
     url: String,
 ) -> Cmd<Value> {
     if !s.core.media.authorized(&url).await {
         return Err("Subtitle session expired".into());
     }
-    on_main(window, move |_| native::subtitle(url)).await
+    on_player(move || native::subtitle(url)).await
 }
 #[tauri::command]
-async fn native_close(window: tauri::WebviewWindow) -> Cmd<Value> {
-    on_main(window, move |_| native::close()).await
+async fn native_close() -> Cmd<Value> {
+    on_player(native::close).await
 }
 #[tauri::command]
 async fn fit_video_window(window: tauri::WebviewWindow, width: f64, height: f64) -> Cmd<Value> {
-    on_main(window, move |host| native::fit_window(host, width, height)).await
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let target = window.clone();
+    window.run_on_main_thread(move || {
+        let result = target.ns_view().map_err(err).and_then(|host| {
+            native::fit_window(host as usize, width, height).map_err(err)
+        });
+        let _ = tx.send(result);
+    }).map_err(err)?;
+    rx.await.map_err(err)?
 }
 #[tauri::command]
-async fn native_resize(window: tauri::WebviewWindow, rect: native::Rect) -> Cmd<Value> {
-    on_main(window, move |host| native::resize(host, rect)).await
+async fn native_resize(rect: native::Rect) -> Cmd<Value> {
+    on_player(move || native::resize(rect)).await
 }
 #[tauri::command]
-async fn native_action(window: tauri::WebviewWindow, action: String, value: f64) -> Cmd<Value> {
+async fn native_action(action: String, value: f64) -> Cmd<Value> {
     if !value.is_finite() {
         return Err("Invalid control value".into());
     }
-    on_main(window, move |_| native::action(&action, value)).await
+    on_player(move || native::action(&action, value)).await
 }
 #[tauri::command]
 fn take_inputs(s: tauri::State<AppState>) -> Vec<String> {
@@ -545,7 +545,7 @@ fn main() {
                 api.prevent_exit();
                 let h = app.clone();
                 let c = app.state::<AppState>().core.clone();
-                native::shutdown();
+                let player_shutdown = native::enqueue(native::shutdown);
                 tauri::async_runtime::spawn(async move {
                     // Release before transfer shutdown, which can take time.
                     // Mark closed under the same lock used by stream_file.
@@ -556,6 +556,9 @@ fn main() {
                         eprintln!("{error}");
                     }
                     c.media.shutdown().await;
+                    if let Err(error) = player_shutdown.await {
+                        eprintln!("Unable to shut down VLC: {error}");
+                    }
                     if let Err(error) = c.restore_playback_transfers().await {
                         eprintln!("Unable to restore transfers on exit: {error}");
                     }

@@ -1,6 +1,69 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { shouldHideControls, CONTROL_IDLE_MS, resolvePlaybackEngine, createVideoClickHandler, handlePlayerEscape } from "../src/player-controls.ts";
+import { shouldHideControls, CONTROL_IDLE_MS, resolvePlaybackEngine, createNativeSeekHandler, createVideoClickHandler, handlePlayerEscape } from "../src/player-controls.ts";
+
+test("rapid VLC scrubbing sends only the last position and invalidates older polls", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [];
+  const handler = createNativeSeekHandler(async (position) => { calls.push(position); });
+  const before = handler.statusToken;
+  assert.notEqual(before, undefined);
+  for (let i = 100; i >= 0; i--) {
+    handler.seek(i);
+    t.mock.timers.tick(10);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(handler.statusToken, undefined);
+  t.mock.timers.tick(120);
+  await Promise.resolve();
+  assert.deepEqual(calls, [0]);
+  assert.notEqual(handler.statusToken, undefined);
+  assert.notEqual(handler.statusToken, before);
+});
+
+test("a slow VLC restart only queues the newest seek and waits for dragging to stop", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [];
+  const handler = createNativeSeekHandler((position) => {
+    const { promise, resolve } = Promise.withResolvers();
+    calls.push({ position, resolve });
+    return promise;
+  });
+  for (const position of [40, 10, 90]) {
+    handler.seek(position);
+    t.mock.timers.tick(120);
+  }
+  assert.equal(handler.statusToken, undefined);
+  assert.equal(calls.length, 1);
+  calls[0].resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls.map((c) => c.position), [40, 90]);
+  handler.seek(20);
+  calls[1].resolve();
+  await Promise.resolve();
+  assert.equal(calls.length, 2);
+  t.mock.timers.tick(120);
+  assert.equal(calls[2].position, 20);
+  calls[2].resolve();
+  await Promise.resolve();
+  assert.notEqual(handler.statusToken, undefined);
+});
+
+test("leaving playback discards a queued seek even if VLC is still restarting", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { promise, resolve } = Promise.withResolvers();
+  const apply = t.mock.fn(() => promise);
+  const handler = createNativeSeekHandler(apply);
+  handler.seek(1);
+  t.mock.timers.tick(120);
+  handler.seek(2);
+  t.mock.timers.tick(120);
+  handler.cancel();
+  resolve();
+  await Promise.resolve();
+  t.mock.timers.tick(500);
+  assert.equal(apply.mock.callCount(), 1);
+});
 
 test("Escape exits fullscreen first, then leaves windowed playback", async () => {
   let fullscreen = true;

@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Playing, Snapshot, bytes, clock } from "./types";
 import { Button, Icon } from "./ui";
-import { createVideoClickHandler, handlePlayerEscape, resolvePlaybackEngine } from "./player-controls";
+import { createNativeSeekHandler, createVideoClickHandler, handlePlayerEscape, resolvePlaybackEngine } from "./player-controls";
 import { TrackMenu } from "./track-menu";
 import { PlaybackTimeline } from "./playback-timeline";
 import { FullName } from "./full-name";
@@ -80,6 +80,7 @@ export function Player({
     lastSaved = useRef(0),
     ended = useRef(false),
     nativeReady = useRef(false),
+    nativeSeek = useRef<ReturnType<typeof createNativeSeekHandler> | null>(null),
     nativePlayback = useRef<{ paused: boolean; pending?: Promise<void> }>({ paused: false }),
     subtitleRequest = useRef(0);
   const torrent = data.torrents.find((t) => t.id === playing.id);
@@ -179,6 +180,7 @@ export function Player({
     if (!url) return;
     const gen = ++session.current;
     nativeReady.current = false;
+    nativeSeek.current = createNativeSeekHandler((t) => control("seek", t));
     nativePlayback.current = { paused: false };
     setNative(null);
     void (async () => {
@@ -221,6 +223,8 @@ export function Player({
     return () => {
       session.current++;
       nativeReady.current = false;
+      nativeSeek.current?.cancel();
+      nativeSeek.current = null;
       obs.disconnect();
       window.removeEventListener("resize", resize);
       void invoke("native_close").catch(() => {});
@@ -241,7 +245,8 @@ export function Player({
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
-      if (engine === "vlc" && nativeReady.current) {
+      const seekToken = nativeSeek.current?.statusToken;
+      if (engine === "vlc" && nativeReady.current && seekToken !== undefined) {
         const requestSession = session.current;
         const playback = nativePlayback.current;
         const pausePending = !!playback.pending;
@@ -250,7 +255,7 @@ export function Player({
             action: "status",
             value: 0,
           });
-          if (live && requestSession === session.current) {
+          if (live && requestSession === session.current && seekToken === nativeSeek.current?.statusToken) {
             setNative(s);
             setVideoSize((old) => old.width === s.width && old.height === s.height ? old : { width: s.width, height: s.height });
             setTime(s.time);
@@ -322,7 +327,7 @@ export function Player({
     const t = Math.max(0, Math.min(requested, duration || requested));
     position.current = t;
     setTime(t);
-    if (engine === "vlc") void control("seek", t);
+    if (engine === "vlc") nativeSeek.current?.seek(t);
     else if (video.current) video.current.currentTime = t;
   };
   const escapePending = useRef(false);
