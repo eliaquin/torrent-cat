@@ -4,7 +4,11 @@ export const subtitleProfiles = {
   quality: { name: "High quality", note: "Extended scene context and a second pass over every line.", batch: 48, context: 32, guide: 1200, review: 1 },
 } as const;
 export type SubtitleProfile = keyof typeof subtitleProfiles;
-export type TranscriptStatus = "new" | "partial" | "saved";
+export type TranscriptStatus = {
+  transcript: "new" | "partial" | "saved";
+  analyzed: boolean;
+  alternate: SubtitleProfile | null;
+};
 
 // Standard short-context rates. See README for the assumptions behind this estimate.
 const textRates: Record<string, [number, number]> = {

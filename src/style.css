@@ -1707,3 +1707,13 @@ input[type="range"] {
 }
 .translation-estimate strong { color: #18584e; }
 .translation-estimate p { line-height: 1.4; }
+
+.subtitle-review { margin: 10px 0; font-size: 13px; }
+.subtitle-review summary { cursor: pointer; font-weight: 600; }
+.subtitle-review ul {
+  padding-left: 20px;
+  max-height: 140px;
+  overflow-y: auto;
+  line-height: 1.65;
+  font-variant-numeric: tabular-nums;
+}

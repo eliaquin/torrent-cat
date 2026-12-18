@@ -14,6 +14,22 @@ impl Checkpoint {
             hex::encode(hash.finalize())
         ))))
     }
+    // Only import a legacy file if its original full identity matches. Atomic
+    // replacement of the new file leaves the old checkpoint intact.
+    pub async fn import(&self, old: &Self) -> Result<()> {
+        match tokio::fs::hard_link(&old.0, &self.0).await {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
     pub async fn load<T: DeserializeOwned + Default>(&self) -> Result<T> {
         match tokio::fs::read(&self.0).await {
             Ok(bytes) => serde_json::from_slice(&bytes).context("Damaged subtitle progress file"),
@@ -25,7 +41,11 @@ impl Checkpoint {
         let folder = self.0.parent().context("Missing progress folder")?;
         tokio::fs::create_dir_all(folder).await?;
         let temp = tempfile::NamedTempFile::new_in(folder)?;
-        tokio::fs::write(temp.path(), serde_json::to_vec(value)?).await?;
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::from_std(temp.reopen()?);
+        file.write_all(&serde_json::to_vec(value)?).await?;
+        file.flush().await?;
+        file.sync_all().await?;
         temp.persist(&self.0)?;
         Ok(())
     }

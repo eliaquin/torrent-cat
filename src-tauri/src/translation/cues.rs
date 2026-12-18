@@ -20,7 +20,7 @@ fn millis(s: &str) -> Option<usize> {
         .checked_add((min * 60 + sec) * 1000 + ms.parse::<usize>().ok()?)
 }
 
-fn stamp(t: usize) -> String {
+pub(super) fn stamp(t: usize) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",
         t / 3600000,
@@ -71,6 +71,17 @@ pub fn parse(input: &str) -> Result<Vec<Cue>> {
     Ok(result)
 }
 
+// Source captions may exceed the model output cap. Keep the full text,
+// while removing invalid WebVTT controls and preventing empty cues.
+pub(super) fn original(cue: &Cue) -> String {
+    let source = cue.text.replace('\0', "�").replace('\r', "\n");
+    if source.trim().is_empty() {
+        "…".into()
+    } else {
+        source
+    }
+}
+
 pub fn render(cues: &[Cue], translated: &[String]) -> Result<String> {
     ensure!(
         !cues.is_empty() && cues.len() == translated.len(),
@@ -85,7 +96,9 @@ pub fn render(cues: &[Cue], translated: &[String]) -> Result<String> {
             .collect::<Vec<_>>()
             .join("\n");
         ensure!(
-            !clean.is_empty() && !clean.contains(['\r', '\0']) && clean.len() <= 8192,
+            !clean.is_empty()
+                && !clean.contains(['\r', '\0'])
+                && (clean.len() <= 8192 || *text == original(cue)),
             "Invalid subtitle returned by the model"
         );
         let safe = clean

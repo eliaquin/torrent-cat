@@ -25,24 +25,29 @@ pub(super) async fn checkpoint(
     stream: usize,
     model: &str,
 ) -> Result<Checkpoint> {
+    // dir already identifies the torrent hash and file index. Reopening a
+    // torrent can change its path or mtime without changing the audio.
+    let stable = Checkpoint::new(dir, "transcript", (stream, model))?;
     let video = jobs::cache_key(path, "speech").await?;
-    Checkpoint::new(dir, "speech", (video, stream, model))
+    let old = Checkpoint::new(dir, "speech", (video, stream, model))?;
+    stable.import(&old).await?;
+    Ok(stable)
 }
 
-pub(super) async fn status(
-    dir: &Path,
-    path: &Path,
-    stream: usize,
-    model: &str,
-) -> Result<&'static str> {
-    let saved: Transcript = checkpoint(dir, path, stream, model).await?.load().await?;
-    Ok(if saved.complete {
-        "saved"
-    } else if saved.next > 0 || saved.window > 0 {
-        "partial"
-    } else {
-        "new"
-    })
+impl Transcript {
+    pub(super) fn completed_cues(&self) -> Option<&[Cue]> {
+        self.complete.then_some(&self.cues)
+    }
+
+    pub(super) fn status(&self) -> &'static str {
+        if self.complete {
+            "saved"
+        } else if self.next > 0 || self.window > 0 {
+            "partial"
+        } else {
+            "new"
+        }
+    }
 }
 
 fn track_language(tag: &str) -> Option<&str> {
@@ -98,9 +103,21 @@ pub(super) struct Audio<'a> {
 }
 
 impl Audio<'_> {
-    pub async fn run(&self, core: &Core, client: &OpenAi, cache: &Checkpoint) -> Result<Vec<Cue>> {
+    pub async fn run(
+        &self,
+        core: &Core,
+        client: &OpenAi,
+        cache: &Checkpoint,
+        expected: Option<&str>,
+    ) -> Result<Vec<Cue>> {
         const WINDOW: usize = 30 * 60;
         let mut saved: Transcript = cache.load().await?;
+        if let Some("saved" | "partial") = expected {
+            ensure!(
+                saved.complete || Some(saved.status()) == expected,
+                "Saved speech progress changed. Check the audio track and model before retrying."
+            );
+        }
         if saved.complete {
             client.status("Using the saved transcript")?;
             return Ok(saved.cues);
@@ -251,6 +268,41 @@ fn append(cues: &mut Vec<Cue>, clip: &Clip, base: usize, value: &Value, timed: b
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn legacy_progress_survives_reopen_and_atomic_saves() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let path = dir.join("movie");
+        std::fs::write(&path, b"video")?;
+        let model = "gpt-transcribe";
+        let video = jobs::cache_key(&path, "speech").await?;
+        let legacy = Checkpoint::new(dir, "speech", (video, 1, model))?;
+        legacy
+            .save(&json!({
+                "window":1800, "next":7, "complete":false,
+                "cues":[{"start":100,"end":900,"text":"Hello"}]
+            }))
+            .await?;
+        let cache = checkpoint(dir, &path, 1, model).await?;
+        assert_eq!(cache.load::<Transcript>().await?.status(), "partial");
+        let moved = dir.join("reopened");
+        std::fs::rename(path, &moved)?;
+        let reopened = checkpoint(dir, &moved, 1, model).await?;
+        let mut saved: Transcript = reopened.load().await?;
+        assert_eq!((saved.window, saved.next), (1800, 7));
+        assert_eq!(saved.cues[0].text, "Hello");
+        saved.complete = true;
+        reopened.save(&saved).await?;
+        assert_eq!(legacy.load::<Transcript>().await?.status(), "partial");
+        assert_eq!(cache.load::<Transcript>().await?.status(), "saved");
+        for (stream, speech_model) in [(2, model), (1, "whisper-1")] {
+            let other = checkpoint(dir, &moved, stream, speech_model).await?;
+            assert_eq!(other.load::<Transcript>().await?.status(), "new");
+        }
+        Ok(())
+    }
+
     #[test]
     fn timestamps_and_repeated_terms_survive_seeks() {
         let mut cues = vec![];

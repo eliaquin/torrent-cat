@@ -5,8 +5,11 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::{collections::HashMap, ops::Range};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+};
 
 #[derive(Default, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +55,54 @@ struct Work {
     memory: Memory,
     lines: Vec<String>,
     reviewed: usize,
+    // Older v1 checkpoints contain only the completed batches above.
+    #[serde(default)]
+    pending: Option<Pending>,
+    #[serde(default)]
+    originals: BTreeSet<usize>,
+    #[serde(default)]
+    unreviewed: BTreeSet<usize>,
+}
+
+const MAX_RETRIES: usize = 2;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pending {
+    range: Range<usize>,
+    ids: Vec<usize>,
+    review: bool,
+    retries: usize,
+}
+
+#[derive(Default, Serialize, Debug)]
+pub(super) struct Report {
+    pub warnings: usize,
+    pub originals: Vec<String>,
+    pub unreviewed: Vec<String>,
+}
+
+pub(super) fn checkpoint(
+    dir: &std::path::Path,
+    cues: &[Cue],
+    lang: &str,
+    model: &str,
+    profile: Profile,
+) -> Result<Checkpoint> {
+    Checkpoint::new(dir, "translation", (cues, lang, model, profile))
+}
+
+pub(super) async fn analyzed(cache: &Checkpoint, total: usize) -> Result<bool> {
+    let work: Work = cache.load().await?;
+    Ok(total > 0 && work.analyzed == total)
+}
+
+fn valid_line(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
+    if raw.len() > 8192 || raw.contains('\0') {
+        return None;
+    }
+    let line = wrap(raw);
+    (!line.is_empty() && line.len() <= 8192 && !line.contains('\r')).then_some(line)
 }
 
 fn section_end(cues: &[Cue], start: usize, max: usize, bytes: usize) -> usize {
@@ -130,7 +181,8 @@ fn issues(cues: &[Cue], work: &Work) -> Vec<bool> {
     let mut flags = vec![false; cues.len()];
     for (i, (cue, line)) in cues.iter().zip(&work.lines).enumerate() {
         let source = cue.text.trim();
-        flags[i] = readability(cues, i, line)
+        flags[i] = work.originals.contains(&i)
+            || readability(cues, i, line)
             || (source.len() > 16 && source == line.trim())
             || work.memory.glossary.iter().any(|t| {
                 source.contains(&t.source)
@@ -193,13 +245,10 @@ impl Translator<'_> {
         Ok(())
     }
 
-    async fn batch(
-        &self,
-        work: &Work,
-        range: Range<usize>,
-        ids: &[usize],
-        review: bool,
-    ) -> Result<Vec<String>> {
+    async fn batch(&self, work: &Work, pending: &Pending) -> Result<Value> {
+        let range = &pending.range;
+        let ids = &pending.ids;
+        let review = pending.review;
         let (_, near) = self.profile.settings();
         let mut start = range.start.saturating_sub(near);
         let mut end = (range.end + near).min(self.cues.len());
@@ -225,7 +274,13 @@ impl Translator<'_> {
         let context: Vec<_> = (start..end)
             .map(|i| {
                 let cue = &self.cues[i];
-                json!([i, cue.text, work.lines.get(i), cue.start, cue.end])
+                json!([
+                    i,
+                    cue.text,
+                    work.lines.get(i).filter(|s| !s.is_empty()),
+                    cue.start,
+                    cue.end
+                ])
             })
             .collect();
         let keys: Vec<_> = ids.iter().map(usize::to_string).collect();
@@ -240,31 +295,99 @@ impl Translator<'_> {
         } else {
             "Translate each requested ID."
         };
+        let repair = if pending.retries > 0 {
+            "The requested IDs were missing or invalid. Return a nonempty string for each, including interjections, fragments, sounds and single characters. Keep the original if there is no natural translation."
+        } else {
+            ""
+        };
         let instructions = format!(
-            "{action} Scene rows are [id, original, translation or null, start_ms, end_ms]. Use the shared guide and surrounding dialogue for natural, consistent character voices. Preserve the meaning of signs and songs, honorifics and proper names. Keep text already in the target language. Each ID must contain only its own dialogue, without commentary or markup. Never merge or omit lines. Aim for 17 characters per second, at most two lines of 42 characters each."
+            "{action} {repair} Scene rows are [id, original, translation or null, start_ms, end_ms]. Use the shared guide and surrounding dialogue for natural, consistent character voices. Preserve the meaning of signs and songs, honorifics and proper names. Keep text already in the target language. Each ID must contain only its own dialogue, without commentary or markup. Never merge or omit lines. Aim for 17 characters per second, at most two lines of 42 characters each."
         );
         let name = if review {
             "subtitle_review"
         } else {
             "subtitles"
         };
-        let response = self
-            .client
+        self.client
             .structured(self.model, name, &instructions, input, schema)
-            .await?;
-        keys.iter()
-            .map(|key| {
-                let line = response[key].as_str().context("Incomplete translation")?;
-                ensure!(
-                    !line.trim().is_empty() && line.len() <= 8192 && !line.contains('\0'),
-                    "Invalid translated subtitle"
-                );
-                Ok(wrap(line))
-            })
-            .collect()
+            .await
     }
 
-    pub async fn run(&self) -> Result<(String, usize)> {
+    // A response commits each usable ID immediately. A retry, even after an
+    // interruption, only asks for the remaining IDs in this scene.
+    async fn finish_batch(&self, work: &mut Work, mut pending: Pending) -> Result<()> {
+        ensure!(
+            pending.range.start < pending.range.end
+                && pending.range.end <= self.cues.len()
+                && pending.retries <= MAX_RETRIES
+                && !pending.ids.is_empty()
+                && pending.ids.iter().all(|id| pending.range.contains(id))
+                && if pending.review {
+                    pending.range.start == work.reviewed && work.lines.len() == self.cues.len()
+                } else if pending.retries == 0 {
+                    pending.range.start == work.lines.len()
+                } else {
+                    pending.range.end == work.lines.len()
+                },
+            "Invalid saved subtitle batch"
+        );
+        loop {
+            if pending.retries > 0 {
+                self.client.status(format!(
+                    "Retrying {} lines · {} of {MAX_RETRIES}",
+                    pending.ids.len(),
+                    pending.retries
+                ))?;
+            }
+            let response = self.batch(work, &pending).await?;
+            if !pending.review {
+                work.lines.resize(pending.range.end, String::new());
+            }
+            pending.ids.retain(|&id| {
+                let Some(line) = valid_line(&response[id.to_string()]) else {
+                    return true;
+                };
+                let unchanged = line == wrap(&self.cues[id].text);
+                if unchanged
+                    && pending.review
+                    && pending.retries > 0
+                    && !work.originals.contains(&id)
+                    && line != work.lines[id]
+                {
+                    // A repair may echo the source as its fallback. Keep the first pass.
+                    return true;
+                }
+                if !unchanged {
+                    work.originals.remove(&id);
+                } else if !pending.review && pending.retries > 0 {
+                    work.originals.insert(id);
+                }
+                work.lines[id] = line;
+                false
+            });
+            if pending.ids.is_empty() || pending.retries == MAX_RETRIES {
+                for id in pending.ids {
+                    if !pending.review {
+                        work.lines[id] = cues::original(&self.cues[id]);
+                        work.originals.insert(id);
+                    } else if !work.originals.contains(&id) {
+                        // A failed review must never destroy a good first pass.
+                        work.unreviewed.insert(id);
+                    }
+                }
+                if pending.review {
+                    work.reviewed = pending.range.end;
+                }
+                work.pending = None;
+                return self.cache.save(work).await;
+            }
+            pending.retries += 1;
+            work.pending = Some(pending.clone());
+            self.cache.save(work).await?;
+        }
+    }
+
+    pub async fn run(&self, require_guide: bool) -> Result<(String, Report)> {
         let cues = self.cues;
         ensure!(
             !cues.is_empty()
@@ -280,11 +403,20 @@ impl Translator<'_> {
                 && work.reviewed <= work.lines.len(),
             "Invalid translation progress"
         );
+        ensure!(
+            !require_guide || work.analyzed == cues.len(),
+            "Saved film guide changed. Check the language, model and profile before retrying."
+        );
         if work.analyzed > 0 {
-            self.client
-                .status(format!("Resuming · {} lines saved", work.lines.len()))?;
+            self.client.status(format!(
+                "Resuming · {} lines saved",
+                work.lines.iter().filter(|line| !line.is_empty()).count()
+            ))?;
         }
         self.analyze(&mut work).await?;
+        if let Some(pending) = work.pending.take() {
+            self.finish_batch(&mut work, pending).await?;
+        }
         let (size, _) = self.profile.settings();
         while work.lines.len() < cues.len() {
             let range = scene(cues, work.lines.len(), size);
@@ -295,9 +427,16 @@ impl Translator<'_> {
                 cues.len()
             ))?;
             let ids: Vec<_> = range.clone().collect();
-            let lines = self.batch(&work, range, &ids, false).await?;
-            work.lines.extend(lines);
-            self.cache.save(&work).await?;
+            self.finish_batch(
+                &mut work,
+                Pending {
+                    range,
+                    ids,
+                    review: false,
+                    retries: 0,
+                },
+            )
+            .await?;
         }
         if self.profile != Profile::Economy {
             let flags = issues(cues, &work);
@@ -314,13 +453,20 @@ impl Translator<'_> {
                         range.end,
                         cues.len()
                     ))?;
-                    let lines = self.batch(&work, range.clone(), &ids, true).await?;
-                    for (i, line) in ids.into_iter().zip(lines) {
-                        work.lines[i] = line;
-                    }
+                    self.finish_batch(
+                        &mut work,
+                        Pending {
+                            range,
+                            ids,
+                            review: true,
+                            retries: 0,
+                        },
+                    )
+                    .await?;
+                } else {
+                    work.reviewed = range.end;
+                    self.cache.save(&work).await?;
                 }
-                work.reviewed = range.end;
-                self.cache.save(&work).await?;
             }
         }
         let warnings = work
@@ -329,13 +475,52 @@ impl Translator<'_> {
             .enumerate()
             .filter(|(i, line)| readability(cues, *i, line))
             .count();
-        Ok((cues::render(cues, &work.lines)?, warnings))
+        let mut text = cues::render(cues, &work.lines)?;
+        let mut report = Report {
+            warnings,
+            ..Default::default()
+        };
+        for (ids, kind, list) in [
+            (&work.originals, "original text", &mut report.originals),
+            (
+                &work.unreviewed,
+                "first translation",
+                &mut report.unreviewed,
+            ),
+        ] {
+            for &id in ids {
+                let cue = cues.get(id).context("Invalid saved review marker")?;
+                let label = format!("#{} · {}", id + 1, cues::stamp(cue.start));
+                text.push_str(&format!("NOTE TorrentCat review {label} · {kind}\n\n"));
+                list.push(label);
+            }
+        }
+        Ok((text, report))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_guide_and_completed_lines_remain_readable() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Checkpoint::new(tmp.path(), "translation", "old")?;
+        cache
+            .save(&json!({
+                "analyzed":2, "reviewed":0, "lines":["Hola"],
+                "memory":{"story":"A film","characters":"Arthur","style":"Natural",
+                    "glossary":[{"source":"Tower","target":"Torre"}]}
+            }))
+            .await?;
+        assert!(analyzed(&cache, 2).await?);
+        let work: Work = cache.load().await?;
+        assert_eq!(work.memory.glossary[0].target, "Torre");
+        assert_eq!(work.lines, ["Hola"]);
+        assert!(work.pending.is_none() && work.originals.is_empty() && work.unreviewed.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn scenes_prefer_pauses_and_review_detects_drift() {

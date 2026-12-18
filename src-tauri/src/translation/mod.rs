@@ -4,7 +4,6 @@ mod cues;
 mod pipeline;
 mod speech;
 mod voice;
-use checkpoint::Checkpoint;
 pub use pipeline::Profile;
 
 use crate::{AppState, core::Core, jobs, media::Source};
@@ -103,6 +102,7 @@ pub struct Request {
     language: String,
     #[serde(default)]
     profile: Option<Profile>,
+    expected: Option<Progress>,
     source: Input,
     token: Uuid,
 }
@@ -112,7 +112,8 @@ pub struct Track {
     name: String,
     label: String,
     url: String,
-    warnings: usize,
+    #[serde(flatten)]
+    report: pipeline::Report,
 }
 
 // Both newly generated and previously saved filenames begin with the target language.
@@ -127,7 +128,7 @@ fn language_label(name: &str) -> &str {
 
 async fn track(core: &Core, path: PathBuf, name: String) -> Track {
     Track {
-        warnings: 0,
+        report: pipeline::Report::default(),
         label: language_label(&name).to_owned(),
         name,
         url: core
@@ -209,26 +210,61 @@ async fn list_translations(core: &Core, id: usize, index: usize) -> Result<Vec<T
     Ok(saved)
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Progress {
+    transcript: String,
+    analyzed: bool,
+    alternate: Option<Profile>,
+}
+
 #[tauri::command]
 pub async fn transcript_status(
     s: State<'_, AppState>,
     id: usize,
     index: usize,
     stream: usize,
-) -> crate::Cmd<&'static str> {
+    language: String,
+    profile: Profile,
+) -> crate::Cmd<Progress> {
     let dir = directory(&s.core, id, index).map_err(crate::err)?;
     let path = s.core.file_path(id, index, true).map_err(crate::err)?;
-    let model = s
-        .core
-        .profile
-        .lock()
+    let prefs = s.core.profile.lock().await.prefs.clone();
+    let saved = speech::checkpoint(&dir, &path, stream, &prefs.transcription_model)
         .await
-        .prefs
-        .transcription_model
-        .clone();
-    speech::status(&dir, &path, stream, &model)
+        .map_err(crate::err)?
+        .load::<speech::Transcript>()
         .await
-        .map_err(crate::err)
+        .map_err(crate::err)?;
+    let mut progress = Progress {
+        transcript: saved.status().into(),
+        analyzed: false,
+        alternate: None,
+    };
+    if let Some(cues) = saved.completed_cues() {
+        let cache = |p| {
+            pipeline::checkpoint(&dir, cues, language.trim(), &prefs.translation_model, p)
+                .map_err(crate::err)
+        };
+        progress.analyzed = pipeline::analyzed(&cache(profile)?, cues.len())
+            .await
+            .map_err(crate::err)?;
+        // Older versions didn't remember a per-video profile. Offer the saved
+        // guide without changing the user's selected processing profile.
+        if !progress.analyzed {
+            for other in [Profile::Quality, Profile::Balanced, Profile::Economy] {
+                if other != profile
+                    && matches!(
+                        pipeline::analyzed(&cache(other)?, cues.len()).await,
+                        Ok(true)
+                    )
+                {
+                    progress.alternate = Some(other);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(progress)
 }
 
 #[tauri::command]
@@ -337,17 +373,18 @@ async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Resul
                 duration,
                 tag,
             }
-            .run(core, &client, &cache)
+            .run(
+                core,
+                &client,
+                &cache,
+                req.expected.as_ref().map(|p| p.transcript.as_str()),
+            )
             .await?
         }
     };
     let profile = req.profile.unwrap_or(prefs.subtitle_profile);
-    let cache = Checkpoint::new(
-        &dir,
-        "translation",
-        (&cues, lang, &prefs.translation_model, profile),
-    )?;
-    let (text, warnings) = pipeline::Translator {
+    let cache = pipeline::checkpoint(&dir, &cues, lang, &prefs.translation_model, profile)?;
+    let (text, report) = pipeline::Translator {
         model: &prefs.translation_model,
         language: lang,
         profile,
@@ -355,7 +392,7 @@ async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Resul
         cues: &cues,
         cache: &cache,
     }
-    .run()
+    .run(req.expected.is_some_and(|p| p.analyzed))
     .await?;
     ensure!(
         dir == directory(core, req.id, req.index)?
@@ -371,10 +408,11 @@ async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Resul
     let target = dir.join(format!("{name}.vtt"));
     let temp = tempfile::NamedTempFile::new_in(&dir)?;
     tokio::fs::write(temp.path(), text).await?;
+    tokio::fs::File::from_std(temp.reopen()?).sync_all().await?;
     temp.persist_noclobber(&target)?;
     cache.remove().await;
     let mut result = track(core, target, name).await;
-    result.warnings = warnings;
+    result.report = report;
     Ok(result)
 }
 

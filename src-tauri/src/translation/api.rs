@@ -242,20 +242,44 @@ mod tests {
             let keys = input["translate_ids"].as_array().unwrap();
             let scene = input["scene"].as_array().unwrap();
             assert!(scene.len() <= 112);
-            let fail_once = body["model"] == "interrupt" && log.len() == 2;
             for key in keys {
                 let id = key.as_str().unwrap().parse::<usize>().unwrap();
                 assert!(scene.iter().any(|line| line[0] == id));
-                if fail_once {
-                    break;
-                }
-                result[key.as_str().unwrap()] = json!(format!("Línea {id}"));
+                let line = match (body["model"].as_str(), stage.as_str(), id) {
+                    (Some("repair"), Some("subtitles"), 1) if log.len() == 1 => json!("  "),
+                    (Some("repair"), Some("subtitles"), 2) => continue,
+                    (Some("repair"), Some("subtitles"), 3) if log.len() == 1 => json!("bad\0text"),
+                    (Some("repair"), Some("subtitles"), 4) if log.len() == 1 => {
+                        json!("a".repeat(8193))
+                    }
+                    (Some("repair"), Some("subtitles"), 5) if log.len() == 1 => json!(false),
+                    (Some("repair"), Some("subtitle_review"), 6) if keys.len() == 2 => {
+                        json!("Source 6")
+                    }
+                    (Some("repair"), Some("subtitle_review"), 2 | 6) => json!(""),
+                    (Some("repair"), Some("subtitle_review"), _) => json!(format!("Revisión {id}")),
+                    (Some("repair"), Some("subtitles"), 0) => json!("Primera"),
+                    _ => json!(format!("Línea {id}")),
+                };
+                result[key.as_str().unwrap()] = line;
             }
         }
         log.push(json!([stage, input["translate_ids"]]));
+        if ((body["model"] == "interrupt" || body["model"] == "repair") && log.len() == 3)
+            || (body["model"] == "repair"
+                && stage == "subtitle_review"
+                && review_calls(&log) == 2
+                && input["translate_ids"] == json!(["2", "6"]))
+        {
+            return Json(json!({"output":[]}));
+        }
         Json(
             json!({"output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":result.to_string()}]}]}),
         )
+    }
+
+    fn review_calls(log: &[Value]) -> usize {
+        log.iter().filter(|r| r[0] == "subtitle_review").count()
     }
 
     async fn server() -> Result<(OpenAi, Log, tokio::task::JoinHandle<()>)> {
@@ -340,19 +364,20 @@ mod tests {
             };
             if model == "interrupt" {
                 assert!(
-                    job.run()
+                    job.run(false)
                         .await
                         .unwrap_err()
                         .to_string()
-                        .contains("Incomplete translation")
+                        .contains("OpenAI returned no translation")
                 );
             }
-            let (text, warnings) = job.run().await?;
+            let (text, report) = job.run(false).await?;
+            let warnings = report.warnings;
             assert_eq!(warnings, 0);
             assert_eq!(cues::parse(&text)?.len(), 101);
             assert!(text.contains("00:05:00.000 --> 00:05:02.000\nLínea 100"));
             let before = log.lock().unwrap().len();
-            assert_eq!(job.run().await?.0, text);
+            assert_eq!(job.run(false).await?.0, text);
             let calls = log.lock().unwrap();
             assert_eq!(calls.len(), before);
             assert_eq!(calls.iter().filter(|v| v[0] == "film_guide").count(), 1);
@@ -371,6 +396,90 @@ mod tests {
                     .sum::<usize>(),
                 expected
             );
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_batches_retry_only_bad_lines_and_keep_the_first_pass() -> Result<()> {
+        let (client, log, server) = server().await?;
+        let tmp = tempfile::tempdir()?;
+        let cues: Vec<_> = (0..110)
+            .map(|i| Cue {
+                start: i * 3000,
+                end: i * 3000 + 2000,
+                text: format!("Source {i}"),
+            })
+            .collect();
+        for profile in [Profile::Economy, Profile::Balanced, Profile::Quality] {
+            log.lock().unwrap().clear();
+            let cache = super::super::pipeline::checkpoint(
+                tmp.path(),
+                &cues,
+                "Spanish",
+                "repair",
+                profile,
+            )?;
+            let job = Translator {
+                client: &client,
+                model: "repair",
+                language: "Spanish",
+                profile,
+                cues: &cues,
+                cache: &cache,
+            };
+            assert!(job.run(true).await.is_err());
+            assert!(log.lock().unwrap().is_empty());
+            // Simulate an interrupted first repair. Restart from the on-disk checkpoint.
+            assert!(
+                job.run(false)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("OpenAI returned no translation")
+            );
+            let partial: Value = cache.load().await?;
+            assert_eq!(partial["lines"][0], "Primera");
+            assert_eq!(partial["pending"]["ids"], json!([1, 2, 3, 4, 5]));
+            if profile == Profile::Quality {
+                assert!(job.run(true).await.is_err());
+                let review: Value = cache.load().await?;
+                assert_eq!(review["pending"]["review"], true);
+                assert_eq!(review["pending"]["ids"], json!([2, 6]));
+                assert_eq!(review["lines"][0], "Revisión 0");
+                assert_eq!(review["lines"][6], "Línea 6");
+            }
+            let (text, report) = job.run(true).await?;
+            let translated = cues::parse(&text)?;
+            assert_eq!(translated.len(), cues.len());
+            assert_eq!(translated[2].text, "Source 2");
+            assert_eq!(translated[6].text, "Línea 6");
+            assert_eq!(translated[109].end, cues[109].end);
+            assert!(text.contains("NOTE TorrentCat review #3 · 00:00:06.000 · original text"));
+            assert_eq!(report.originals, ["#3 · 00:00:06.000"]);
+            if profile == Profile::Quality {
+                assert_eq!(report.unreviewed, ["#7 · 00:00:18.000"]);
+                assert_eq!(translated[109].text, "Revisión 109");
+            } else {
+                assert!(report.unreviewed.is_empty());
+                assert_eq!(translated[0].text, "Primera");
+                assert_eq!(translated[109].text, "Línea 109");
+            }
+            let requests = log.lock().unwrap();
+            assert_eq!(requests[2][1], json!(["1", "2", "3", "4", "5"]));
+            assert_eq!(requests[3][1], requests[2][1]);
+            assert_eq!(requests[4][1], json!(["2"]));
+            assert_eq!(requests.iter().filter(|r| r[0] == "film_guide").count(), 1);
+            if profile == Profile::Quality {
+                let reviews: Vec<_> = requests
+                    .iter()
+                    .filter(|r| r[0] == "subtitle_review")
+                    .collect();
+                assert_eq!(reviews[1][1], json!(["2", "6"]));
+                assert_eq!(reviews[2][1], json!(["2", "6"]));
+                assert_eq!(reviews[3][1], json!(["2", "6"]));
+            }
         }
         server.abort();
         Ok(())
@@ -396,7 +505,7 @@ mod tests {
             cues: &cues,
             cache: &cache,
         };
-        let (text, _) = job.run().await?;
+        let (text, _) = job.run(false).await?;
         assert_eq!(cues::parse(&text)?.len(), 2002);
         assert!(text.contains("Línea 2001"));
         assert_eq!(
@@ -446,22 +555,34 @@ mod tests {
             tag: "eng",
         };
         let cache = speech::checkpoint(tmp.path(), &path, 0, audio.model).await?;
-        let first = audio.run(&core, &client, &cache).await?;
+        assert!(
+            audio
+                .run(&core, &client, &cache, Some("saved"))
+                .await
+                .is_err()
+        );
+        assert!(log.lock().unwrap().is_empty());
+        let first = audio.run(&core, &client, &cache, None).await?;
         let requests = log.lock().unwrap().len();
         assert!(requests >= 1);
+        assert_eq!(cache.load::<speech::Transcript>().await?.status(), "saved");
         assert_eq!(
-            speech::status(tmp.path(), &path, 0, audio.model).await?,
-            "saved"
-        );
-        assert_eq!(
-            speech::status(tmp.path(), &path, 1, audio.model).await?,
+            speech::checkpoint(tmp.path(), &path, 1, audio.model)
+                .await?
+                .load::<speech::Transcript>()
+                .await?
+                .status(),
             "new"
         );
         assert_eq!(
-            speech::status(tmp.path(), &path, 0, "whisper-1").await?,
+            speech::checkpoint(tmp.path(), &path, 0, "whisper-1")
+                .await?
+                .load::<speech::Transcript>()
+                .await?
+                .status(),
             "new"
         );
-        let replay = audio.run(&core, &client, &cache).await?;
+        let replay = audio.run(&core, &client, &cache, Some("saved")).await?;
         assert_eq!(log.lock().unwrap().len(), requests);
         assert_eq!(first.len(), replay.len());
         assert!(first.windows(2).all(|c| c[0].end <= c[1].start));
@@ -474,7 +595,8 @@ mod tests {
             cues: &first,
             cache: &cache,
         };
-        let (text, warnings) = job.run().await?;
+        let (text, report) = job.run(false).await?;
+        let warnings = report.warnings;
         let translated = cues::parse(&text)?;
         assert_eq!(translated.len(), first.len());
         assert_eq!(translated.last().unwrap().end, first.last().unwrap().end);
