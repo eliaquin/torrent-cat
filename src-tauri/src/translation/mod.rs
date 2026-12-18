@@ -216,14 +216,18 @@ pub async fn translate_subtitles(
     result
 }
 
-fn check_media(probe: &Value, source: &Input) -> Result<()> {
+fn check_media(probe: &Value, source: &Input, max_minutes: u32) -> Result<f64> {
     let duration = probe["format"]["duration"]
         .as_str()
         .and_then(|v| v.parse::<f64>().ok())
         .context("Could not determine video duration")?;
     ensure!(
-        duration > 0. && duration <= 1800.,
-        "Choose a video up to 30 minutes long"
+        duration.is_finite() && duration > 0.,
+        "Could not determine video duration"
+    );
+    ensure!(
+        max_minutes == 0 || duration <= f64::from(max_minutes) * 60.,
+        "This video exceeds the {max_minutes}-minute limit. Change it in Preferences → Subtitles."
     );
     let streams = probe["streams"]
         .as_array()
@@ -235,7 +239,7 @@ fn check_media(probe: &Value, source: &Input) -> Result<()> {
         "Choose a video"
     );
     let (index, kind) = match source {
-        Input::File { .. } => return Ok(()),
+        Input::File { .. } => return Ok(duration),
         Input::Audio { stream } => (*stream, "audio"),
         Input::Embedded { stream } => (*stream, "subtitle"),
     };
@@ -245,7 +249,7 @@ fn check_media(probe: &Value, source: &Input) -> Result<()> {
             .any(|v| v["index"] == index && v["codec_type"] == kind),
         "This track is unavailable"
     );
-    Ok(())
+    Ok(duration)
 }
 
 async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Result<Track> {
@@ -266,8 +270,8 @@ async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Resul
     let dir = directory(core, req.id, req.index)?;
     let path = core.file_path(req.id, req.index, true)?;
     let probe = jobs::probe(core, req.id, req.index).await?;
-    check_media(&probe, &req.source)?;
     let prefs = core.profile.lock().await.prefs.clone();
+    let duration = check_media(&probe, &req.source, prefs.subtitle_max_minutes)?;
     let secret = tokio::task::spawn_blocking(key)
         .await??
         .context("Add an API key in Preferences → Subtitles")?;
@@ -281,19 +285,30 @@ async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Resul
         Input::File { path } => cues::parse(&jobs::subtitle_text(path).await?)?,
         Input::Embedded { stream } => {
             let _permit = core.jobs.acquire().await?;
-            let bytes = extract(&path, stream, false).await.context(
+            let bytes = extract(&path, stream, None).await.context(
                 "Could not read text subtitles. For bitmap subtitles, select audio instead.",
             )?;
             cues::parse(std::str::from_utf8(&bytes)?)?
         }
         Input::Audio { stream } => {
-            let bytes = {
-                let _permit = core.jobs.acquire().await?;
-                extract(&path, stream, true)
-                    .await
-                    .context("Could not extract this audio track")?
-            };
-            client.transcribe(&prefs.transcription_model, bytes).await?
+            // Bound PCM memory independently of the user’s video length limit.
+            const WINDOW_SECONDS: usize = 30 * 60;
+            let seconds = duration.ceil() as usize;
+            let mut transcript = Vec::new();
+            for start in (0..seconds).step_by(WINDOW_SECONDS) {
+                let length = WINDOW_SECONDS.min(seconds - start);
+                let bytes = {
+                    let _permit = core.jobs.acquire().await?;
+                    extract(&path, stream, Some((start, length)))
+                        .await
+                        .context("Could not extract this audio track")?
+                };
+                client
+                    .transcribe(&prefs.transcription_model, &bytes, start, &mut transcript)
+                    .await?;
+            }
+            ensure!(!transcript.is_empty(), "No dialogue detected on this track");
+            transcript
         }
     };
     let text = client
@@ -316,19 +331,33 @@ async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Resul
     Ok(track(core, target, name).await)
 }
 
-async fn extract(path: &std::path::Path, stream: usize, audio: bool) -> Result<Vec<u8>> {
+async fn extract(
+    path: &Path,
+    stream: usize,
+    audio_window: Option<(usize, usize)>,
+) -> Result<Vec<u8>> {
     let mut args = jobs::args(&[
         "-nostdin",
         "-v",
         "error",
         "-protocol_whitelist",
         "file,pipe",
-        "-i",
     ]);
-    args.push(path.to_string_lossy().into_owned());
-    args.extend(jobs::args(&["-map", &format!("0:{stream}"), "-t", "1800"]));
-    if audio {
+    if let Some((start, _)) = audio_window
+        && start > 0
+    {
+        args.extend(jobs::args(&["-ss", &start.to_string()]));
+    }
+    args.extend(jobs::args(&[
+        "-i",
+        &path.to_string_lossy(),
+        "-map",
+        &format!("0:{stream}"),
+    ]));
+    if let Some((_, length)) = audio_window {
         args.extend(jobs::args(&[
+            "-t",
+            &length.to_string(),
             "-af",
             "aresample=async=1:first_pts=0",
             "-ac",
@@ -426,11 +455,22 @@ mod tests {
     fn rejects_unknown_long_and_wrong_tracks() {
         let audio = Input::Audio { stream: 1 };
         let mut probe = json!({"format":{"duration":"1800.0"},"streams":[{"index":0,"codec_type":"video"},{"index":1,"codec_type":"audio"}]});
-        check_media(&probe, &audio).unwrap();
-        assert!(check_media(&probe, &Input::Embedded { stream: 1 }).is_err());
-        for duration in ["1800.01", "NaN", "inf", "", "0"] {
+        check_media(&probe, &audio, 30).unwrap();
+        assert!(check_media(&probe, &audio, 29).is_err());
+        assert!(check_media(&probe, &Input::Embedded { stream: 1 }, 0).is_err());
+        probe["format"]["duration"] = json!("1800.01");
+        assert!(check_media(&probe, &audio, 30).is_err());
+        assert_eq!(check_media(&probe, &audio, 31).unwrap(), 1800.01);
+        probe["format"]["duration"] = json!("10800");
+        assert!(check_media(&probe, &audio, 0).is_ok());
+        let external = Input::File {
+            path: String::new(),
+        };
+        assert!(check_media(&probe, &external, 120).is_err());
+        assert!(check_media(&probe, &external, 180).is_ok());
+        for duration in ["NaN", "inf", "", "0", "-1"] {
             probe["format"]["duration"] = json!(duration);
-            assert!(check_media(&probe, &audio).is_err());
+            assert!(check_media(&probe, &audio, 0).is_err());
         }
     }
 
@@ -455,6 +495,21 @@ mod tests {
         let prefs: crate::Preferences =
             serde_json::from_value(json!({"videoEngine":"builtin","openaiKey":"never-store"}))
                 .unwrap();
+        assert_eq!(prefs.subtitle_max_minutes, 30);
+        for minutes in [0, 15, 120] {
+            let custom: crate::Preferences =
+                serde_json::from_value(json!({"subtitleMaxMinutes":minutes})).unwrap();
+            assert_eq!(
+                serde_json::to_value(custom).unwrap()["subtitleMaxMinutes"],
+                minutes
+            );
+        }
+        for invalid in [json!(-1), json!(1.5), json!(null)] {
+            assert!(
+                serde_json::from_value::<crate::Preferences>(json!({"subtitleMaxMinutes":invalid}))
+                    .is_err()
+            );
+        }
         assert_eq!(prefs.transcription_model, "gpt-transcribe");
         assert_eq!(prefs.translation_model, "gpt-6.3-astra");
         assert_eq!(prefs.video_engine, "builtin");
@@ -475,7 +530,7 @@ mod tests {
         let file = tmp.path().join("test.mkv");
         tokio::fs::write(
             &sub,
-            "1\r\n00:00:00,100 --> 00:00:00,900\r\n駅で会いましょう。\r\n",
+            "1\r\n00:00:00,100 --> 00:00:00,900\r\n駅で会いましょう。\r\n\r\n2\r\n00:30:00,100 --> 00:30:00,900\r\nLater\r\n",
         )
         .await?;
         let external =
@@ -495,6 +550,20 @@ mod tests {
                 "sine=duration=1",
                 "-i",
                 sub.to_str().unwrap(),
+                "-itsoffset",
+                "1800",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:s",
+                "-map",
+                "3:a",
                 "-c:v",
                 "mpeg4",
                 "-c:a",
@@ -506,11 +575,16 @@ mod tests {
             20,
         )
         .await?;
-        let text = extract(&file, 2, false).await?;
+        let text = extract(&file, 2, None).await?;
         let embedded = cues::parse(std::str::from_utf8(&text)?)?;
         assert_eq!(embedded[0].text, external[0].text);
         assert_eq!((embedded[0].start, embedded[0].end), (100, 900));
-        let pcm = extract(&file, 1, true).await?;
+        assert_eq!(embedded[1].text, "Later");
+        assert_eq!((embedded[1].start, embedded[1].end), (1800100, 1800900));
+        let later = extract(&file, 3, Some((1800, 1))).await?;
+        assert!((31900..=32100).contains(&later.len()));
+        assert!(later.iter().any(|&sample| sample != 0));
+        let pcm = extract(&file, 1, Some((0, 1))).await?;
         assert!((31900..=32100).contains(&pcm.len()));
         Ok(())
     }

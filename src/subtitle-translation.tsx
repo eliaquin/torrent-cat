@@ -38,6 +38,24 @@ export function SubtitleSettings({ prefs, update, report }: {
       </div>
       <p role="status">{saved ? "Key saved in macOS Keychain." : "Keys are stored in macOS Keychain."} API usage is billed separately.</p>
     </div>
+    <div className="preference">
+      <label htmlFor="subtitleMaxMinutes">Maximum video length (minutes)</label>
+      <div className="path-selector-controls">
+        <input id="subtitleMaxMinutes" className="text-input" type="number" min={0} step={1}
+          max={4294967295} required aria-describedby="subtitle-limit-help"
+          key={prefs.subtitleMaxMinutes} defaultValue={prefs.subtitleMaxMinutes}
+          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+          onBlur={(e) => {
+            const input = e.currentTarget;
+            const minutes = input.valueAsNumber;
+            const valid = input.validity.valid;
+            input.value = String(prefs.subtitleMaxMinutes);
+            if (!valid) report("Enter a whole number of minutes or 0 for no limit.");
+            else if (minutes !== prefs.subtitleMaxMinutes) void update({ ...prefs, subtitleMaxMinutes: minutes });
+          }} />
+      </div>
+      <p id="subtitle-limit-help">Set to 0 for no limit. Longer videos can take more time and cost more to process.</p>
+    </div>
     {([
       ["subtitleLanguage", "Translate into", "Enter a language or regional variant, such as Spanish (Latin America)."],
       ["transcriptionModel", "Transcription model", "Use an Audio Transcriptions model ID. gpt-transcribe uses estimated timing. whisper-1 provides segment times until February 26, 2027."],
@@ -61,7 +79,7 @@ export function SubtitleSettings({ prefs, update, report }: {
     ))}
     <div className="preference">
       <strong>Generate subtitles from the player</strong>
-      <p>Open Subtitles → Translate subtitles… on a downloaded video up to 30 minutes long. Choose a text track to skip audio transcription. Requires FFmpeg and FFprobe.</p>
+      <p>Open Subtitles → Translate subtitles… on a fully downloaded video. Choose a text track to skip audio transcription. Requires FFmpeg and FFprobe.</p>
     </div>
   </>;
 }

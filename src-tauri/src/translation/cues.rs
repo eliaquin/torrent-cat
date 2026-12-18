@@ -13,10 +13,11 @@ fn millis(s: &str) -> Option<usize> {
     let min = parts.next()?.parse::<usize>().ok()?;
     let hour = parts.next().unwrap_or("0").parse::<usize>().ok()?;
     let sec = sec.parse::<usize>().ok()?;
-    if parts.next().is_some() || hour > 24 || min >= 60 || sec >= 60 || ms.len() != 3 {
+    if parts.next().is_some() || min >= 60 || sec >= 60 || ms.len() != 3 {
         return None;
     }
-    Some(((hour * 60 + min) * 60 + sec) * 1000 + ms.parse::<usize>().ok()?)
+    hour.checked_mul(3_600_000)?
+        .checked_add((min * 60 + sec) * 1000 + ms.parse::<usize>().ok()?)
 }
 
 fn stamp(t: usize) -> String {
@@ -178,6 +179,12 @@ pub fn approximate(start: usize, end: usize, text: &str) -> Vec<Cue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_video_timestamps_are_not_clock_times() {
+        assert_eq!(millis("25:01:02.345"), Some(90_062_345));
+        assert_eq!(millis(&format!("{}:00:00.000", usize::MAX)), None);
+    }
 
     #[test]
     fn preserve_timing_but_disallow_injected_cues() {

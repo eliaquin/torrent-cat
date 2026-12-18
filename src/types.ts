@@ -8,6 +8,7 @@ export type Preferences = {
   watchFolder: string;
   autoAddTorrents: boolean;
   subtitleLanguage: string;
+  subtitleMaxMinutes: number;
   transcriptionModel: string;
   translationModel: string;
   globalTrackers: string[];

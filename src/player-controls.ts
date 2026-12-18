@@ -21,6 +21,14 @@ export function createPlaybackBookmarks() {
   };
 }
 
+export function subtitleDurationError(seconds: number, maxMinutes: number) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "Could not determine video duration.";
+  if (maxMinutes > 0 && seconds > maxMinutes * 60) {
+    return `This video exceeds the ${maxMinutes}-minute limit. Change it in Preferences → Subtitles.`;
+  }
+  return "";
+}
+
 export type TranslationTrack = { url: string; name: string; label: string };
 
 export function preferredTranslation(tracks: TranslationTrack[], remembered: string | null, language: string) {

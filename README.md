@@ -43,11 +43,13 @@ Currently tested on Apple Silicon. No prebuilt releases are available. Linux and
 
 In **Preferences → Subtitles**, save an OpenAI API key, choose a target language and enter model IDs. The key is stored in macOS Keychain, shared by TorrentCat profiles on this Mac. Remove it from the same panel. The defaults are `gpt-transcribe` for [recorded speech](https://developers.openai.com/api/docs/guides/speech-to-text) and [`gpt-6.3-astra`](https://developers.openai.com/api/docs/models/gpt-6.3-astra) for translation. TorrentCat sets Astra's reasoning effort to `low`, its lowest supported level. Other translation models use their own defaults and must support [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) through the Responses API.
 
-Open a fully downloaded torrent video of up to 30 minutes in the built-in or embedded VLC player. Choose **Subtitles → Translate subtitles…**. FFmpeg and FFprobe are required.
+**Maximum video length (minutes)** defaults to 30. Enter a whole number in **Preferences → Subtitles** to change the limit, or use **0** for no duration limit. This applies to new translations from audio, embedded subtitles and external files. Longer videos can take more time and incur higher API charges.
+
+Open a fully downloaded torrent video in the built-in or embedded VLC player. Choose **Subtitles → Translate subtitles…**. FFmpeg and FFprobe are required.
 
 - Choose a text track or an external SRT or WebVTT file to send just the subtitle text and preserve cue timings. Styling and positioning may change. For bitmap or burned-in subtitles, use the audio track.
 - Choose audio to extract the track in memory and send it to OpenAI in sections. With `gpt-transcribe`, TorrentCat estimates timings using quieter breaks in the audio and sentence lengths. Music and overlapping voices can affect synchronization. For native segment times, `whisper-1` and `gpt-4o-transcribe-diarize` are supported until [OpenAI retires them on February 26, 2027](https://developers.openai.com/api/docs/deprecations).
-- Each translation batch includes the full episode text for context. Only start a translation with material you can share with OpenAI. API charges apply and cancelling cannot reverse completed requests. Offline mode disables new translations.
+- Translation batches include the full transcript for context when it fits. Long transcripts are split into sections and recent translations carry over between sections. Only start a translation with material you can share with OpenAI. API charges apply and cancelling cannot reverse completed requests. Offline mode disables new translations.
 
 Completed WebVTT files are kept under `translations/` in the app profile, separate from the temporary subtitle cache. TorrentCat associates them with the torrent info hash and file index so they survive a restart or recheck. Saved translations appear directly in **Subtitles** without another API call. The player restores your last translation for that episode. Selecting Off or a different type of track disables automatic translation selection for that episode.
 

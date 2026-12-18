@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { shouldHideControls, CONTROL_IDLE_MS, resolvePlaybackEngine, createNativeSeekHandler, createPlaybackBookmarks, createVideoClickHandler, handlePlayerEscape, preferredTranslation, resumePosition, translationOptions } from "../src/player-controls.ts";
+import { shouldHideControls, CONTROL_IDLE_MS, resolvePlaybackEngine, createNativeSeekHandler, createPlaybackBookmarks, createVideoClickHandler, handlePlayerEscape, preferredTranslation, resumePosition, subtitleDurationError, translationOptions } from "../src/player-controls.ts";
 
 test("finishing a video clears its resume point even before the next library snapshot", () => {
   const bookmarks = createPlaybackBookmarks();
@@ -22,6 +22,15 @@ test("leaving on the final frame before the end event and opening old bookmarks 
   assert.equal(resumePosition(60.1, 60), 0);
   assert.equal(resumePosition(58.9, 60), 58.9);
   assert.equal(resumePosition(25, 0), 25);
+});
+
+test("subtitle duration uses the configured minutes and 0 removes the limit", () => {
+  assert.equal(subtitleDurationError(1800, 30), "");
+  assert.match(subtitleDurationError(1800.01, 30), /30-minute.*Preferences/);
+  assert.match(subtitleDurationError(601, 10), /10-minute/);
+  assert.equal(subtitleDurationError(5400, 90), "");
+  assert.equal(subtitleDurationError(14400, 0), "");
+  for (const seconds of [NaN, Infinity, 0, -1]) assert.match(subtitleDurationError(seconds, 0), /duration/);
 });
 
 test("reopening selects the saved name across fresh media URLs and honors switching away", () => {

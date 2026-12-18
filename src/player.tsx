@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Playing, Snapshot, bytes, clock } from "./types";
 import { Button, Icon } from "./ui";
-import { createNativeSeekHandler, createPlaybackBookmarks, createVideoClickHandler, handlePlayerEscape, preferredTranslation, resolvePlaybackEngine, resumePosition, translationOptions, type TranslationTrack } from "./player-controls";
+import { createNativeSeekHandler, createPlaybackBookmarks, createVideoClickHandler, handlePlayerEscape, preferredTranslation, resolvePlaybackEngine, resumePosition, subtitleDurationError, translationOptions, type TranslationTrack } from "./player-controls";
 import { TranslationDialog } from "./subtitle-translation";
 import { TrackMenu } from "./track-menu";
 import { PlaybackTimeline } from "./playback-timeline";
@@ -559,7 +559,7 @@ export function Player({
           : !data.tools.ffmpeg || !data.tools.ffprobe ? "Install FFmpeg and FFprobe to translate subtitles."
           : !probe.streams ? "Video information is unavailable. Try again after the video loads."
           : !probe.streams.some((s) => s.codec_type === "video") ? "Choose a video."
-          : Number(probe.format?.duration) > 1800 ? "Choose a video up to 30 minutes long." : ""}
+          : subtitleDurationError(Number(probe.format?.duration), data.profile.prefs.subtitleMaxMinutes)}
         close={() => setTranslating(false)}
         saved={saved}
         apply={applyTranslation} />}
