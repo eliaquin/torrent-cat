@@ -24,6 +24,9 @@ pub struct Preferences {
     pub highest_playback_priority: bool,
     pub watch_folder: String,
     pub auto_add_torrents: bool,
+    pub subtitle_language: String,
+    pub transcription_model: String,
+    pub translation_model: String,
     pub global_trackers: Vec<String>,
 }
 impl Default for Preferences {
@@ -37,6 +40,9 @@ impl Default for Preferences {
             highest_playback_priority: true,
             watch_folder: String::new(),
             auto_add_torrents: false,
+            subtitle_language: "Spanish (Latin America)".into(),
+            transcription_model: "gpt-transcribe".into(),
+            translation_model: crate::translation::ASTRA_MODEL.into(),
             global_trackers: vec![],
         }
     }

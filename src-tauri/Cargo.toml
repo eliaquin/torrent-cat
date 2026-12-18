@@ -11,6 +11,7 @@ default-run = "torrent-cat"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart"] }
 tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
@@ -48,9 +49,7 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
 objc2-app-kit = { version = "0.3", features = ["NSView", "NSWindow", "NSWorkspace", "block2"] }
-
-[dev-dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+security-framework = "3"
 
 [profile.release]
 lto = "thin"

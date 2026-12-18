@@ -1678,3 +1678,19 @@ input[type="range"] {
   .library-workspace .shelf-search { width: 170px; }
   .library-drop-hint { display: none; }
 }
+
+.translation-options {
+  display: grid;
+  gap: 14px;
+  margin-top: 18px;
+  overflow-wrap: anywhere;
+}
+.translation-options label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.translation-options .text-input { min-width: 0; border-color: #bbb; }
+.translation-options p { margin: 0; color: #53565a; font-size: 13px; }
+.translation-options [role="alert"] { color: var(--danger-text); }
+.translation-options [role="status"] { font-weight: 600; color: #00695c; }

@@ -9,10 +9,12 @@ import {
 import { Snapshot, Preferences } from "./types";
 import { VlcRecommendation } from "./vlc-recommendation";
 import { Button, Icon } from "./ui";
+import { SubtitleSettings } from "./subtitle-translation";
 const categories = [
   ["general", "tune", "General"],
   ["folders", "folder_open", "Folders"],
   ["playback", "play_circle_outline", "Playback"],
+  ["subtitles", "subtitles", "Subtitles"],
   ["trackers", "wifi", "Trackers"],
 ] as const;
 type Category = typeof categories[number][0];
@@ -235,6 +237,9 @@ export function Settings({
               for playback.
             </p>
           </div>
+        </Section>
+        <Section id="subtitles" title="Subtitles with OpenAI" active={category}>
+          {category === "subtitles" && <SubtitleSettings prefs={prefs} update={update} report={report} />}
         </Section>
         <Section
           id="general"

@@ -7,6 +7,9 @@ export type Preferences = {
   highestPlaybackPriority: boolean;
   watchFolder: string;
   autoAddTorrents: boolean;
+  subtitleLanguage: string;
+  transcriptionModel: string;
+  translationModel: string;
   globalTrackers: string[];
 };
 export type TorrentFile = { name: string; length: number; included: boolean };

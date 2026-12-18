@@ -119,6 +119,7 @@ struct Player {
     paused: bool,
     rate: f32,
     subtitle_files: Vec<CString>,
+    subtitle_labels: SubtitleLabels,
     restart: Option<Restart>,
     video_recovery: VideoRecovery,
 }
@@ -351,6 +352,7 @@ pub fn open(
             paused: false,
             rate: 1.0,
             subtitle_files: Vec::new(),
+            subtitle_labels: SubtitleLabels::default(),
             restart: None,
             video_recovery: VideoRecovery::default(),
         };
@@ -635,13 +637,14 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
             "replay" => {
                 s.video_recovery.clear();
                 s.paused = false;
-                call!(
-                    s,
-                    "libvlc_media_player_play",
-                    unsafe extern "C" fn(*mut c_void) -> i32,
-                    p
-                );
-                s.set_time(0)?;
+                // The old media retains :start-time, and VLC can ignore a seek
+                // before the new input is ready. Rebuild it without that option.
+                let tracks = SelectedTracks {
+                    audio: s.track(false)?,
+                    subtitle: s.track(true)?,
+                };
+                s.restart = None;
+                s.play_input(0.0, Some(tracks))?;
             }
             "pause" => {
                 s.video_recovery.clear();
@@ -735,12 +738,14 @@ pub fn action(action: &str, value: f64) -> Result<Value> {
         }
         let audio_track = s.track(false)?;
         let subtitle_track = s.track(true)?;
+        let mut subtitles = tracks(s, true)?;
+        s.subtitle_labels.apply(&mut subtitles);
         let (mut width, mut height) = (0u32, 0u32);
         let _ = call!(s, "libvlc_video_get_size",
             unsafe extern "C" fn(*mut c_void, u32, *mut u32, *mut u32) -> i32,
             p, 0, &mut width, &mut height);
         Ok(
-            json!({"time":(time.max(0) as f64)/1000.0,"duration":(length.max(0) as f64)/1000.0,"state":state,"paused":playback_paused(s.paused,state),"width":width,"height":height,"audio":tracks(s,false)?,"subtitles":tracks(s,true)?,"audioTrack":audio_track,"subtitleTrack":subtitle_track}),
+            json!({"time":(time.max(0) as f64)/1000.0,"duration":(length.max(0) as f64)/1000.0,"state":state,"paused":playback_paused(s.paused,state),"width":width,"height":height,"audio":tracks(s,false)?,"subtitles":subtitles,"audioTrack":audio_track,"subtitleTrack":subtitle_track}),
         )
     }
 }
@@ -757,7 +762,50 @@ struct Track {
     name: *mut c_char,
     next: *mut Track,
 }
-unsafe fn tracks(s: &Player, subtitles: bool) -> Result<Value> {
+#[derive(Serialize)]
+struct TrackInfo {
+    id: i32,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation: Option<String>,
+}
+
+struct Translation {
+    label: String,
+    url: String,
+}
+
+#[derive(Default)]
+struct SubtitleLabels {
+    pending: Option<(Vec<i32>, Translation)>,
+    by_id: std::collections::HashMap<i32, Translation>,
+}
+
+impl SubtitleLabels {
+    // VLC adds external tracks asynchronously. The displayed number and the
+    // selected track can both differ from the new track's actual ID.
+    fn apply(&mut self, tracks: &mut [TrackInfo]) {
+        if let Some((previous, _)) = &self.pending
+            && let Some(new) = tracks.iter().find(|t| t.id >= 0 && !previous.contains(&t.id))
+            && let Some((_, label)) = self.pending.take()
+        {
+            self.by_id.insert(new.id, label);
+        }
+        for track in tracks {
+            if let Some(translation) = self.by_id.get(&track.id) {
+                track.translation = Some(translation.url.clone());
+                let label = &translation.label;
+                if track.name.is_empty() {
+                    track.name.clone_from(label);
+                } else {
+                    track.name.push_str(&format!(" - [{label}]"));
+                }
+            }
+        }
+    }
+}
+
+unsafe fn tracks(s: &Player, subtitles: bool) -> Result<Vec<TrackInfo>> {
     unsafe {
         let first = if subtitles {
             call!(
@@ -778,7 +826,12 @@ unsafe fn tracks(s: &Player, subtitles: bool) -> Result<Value> {
         let mut result = Vec::new();
         while !cur.is_null() && result.len() < 100 {
             let t = &*cur;
-            result.push(json!({"id":t.id,"name":if t.name.is_null(){String::new()}else{CStr::from_ptr(t.name).to_string_lossy().into_owned()}}));
+            let name = if t.name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(t.name).to_string_lossy().into_owned()
+            };
+            result.push(TrackInfo { id: t.id, name, translation: None });
             cur = t.next;
         }
         if !first.is_null() {
@@ -789,15 +842,17 @@ unsafe fn tracks(s: &Player, subtitles: bool) -> Result<Value> {
                 first
             );
         }
-        Ok(json!(result))
+        Ok(result)
     }
 }
 
-pub fn subtitle(url: String) -> Result<Value> {
+pub fn subtitle(url: String, label: Option<String>) -> Result<Value> {
     let mut guard = PLAYER.lock().unwrap();
     let s = guard.as_mut().context("Native player is not open")?;
     let url = CString::new(url)?;
     unsafe {
+        let mut before = tracks(s, true)?;
+        s.subtitle_labels.apply(&mut before);
         let result = call!(
             s,
             "libvlc_media_player_add_slave",
@@ -810,6 +865,10 @@ pub fn subtitle(url: String) -> Result<Value> {
         if result != 0 {
             bail!("VLC could not load subtitles");
         }
+        s.subtitle_labels.pending = label.map(|label| {
+            let translation = Translation { label, url: url.to_string_lossy().into_owned() };
+            (before.into_iter().map(|track| track.id).collect(), translation)
+        });
     }
     if !s.subtitle_files.contains(&url) {
         s.subtitle_files.push(url);
@@ -820,6 +879,27 @@ pub fn subtitle(url: String) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translated_track_keeps_its_label_across_vlc_status_updates() {
+        let track = |id, name: &str| TrackInfo { id, name: name.into(), translation: None };
+        let mut labels = SubtitleLabels {
+            pending: Some((vec![-1, 12], Translation { label: "Español".into(), url: "test.vtt".into() })),
+            ..Default::default()
+        };
+        labels.apply(&mut [track(12, "Track 8 - [Thai]")]);
+        for _ in 0..2 {
+            let mut list = [track(-1, "Off"), track(2, "Track 9"), track(12, "Track 8 - [Thai]")];
+            labels.apply(&mut list);
+            assert_eq!(list[0].name, "Off");
+            assert_eq!(list[1].name, "Track 9 - [Español]");
+            assert_eq!(list[1].translation.as_deref(), Some("test.vtt"));
+            assert_eq!(list[2].name, "Track 8 - [Thai]");
+        }
+        let mut manual = [track(23, "Track 10")];
+        labels.apply(&mut manual);
+        assert_eq!(manual[0].name, "Track 10");
+    }
 
     #[test]
     fn pause_intent_survives_vlc_waiting_for_torrent_pieces() {

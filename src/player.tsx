@@ -5,12 +5,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Playing, Snapshot, bytes, clock } from "./types";
 import { Button, Icon } from "./ui";
-import { createNativeSeekHandler, createVideoClickHandler, handlePlayerEscape, resolvePlaybackEngine } from "./player-controls";
+import { createNativeSeekHandler, createPlaybackBookmarks, createVideoClickHandler, handlePlayerEscape, preferredTranslation, resolvePlaybackEngine, resumePosition, translationOptions, type TranslationTrack } from "./player-controls";
+import { TranslationDialog } from "./subtitle-translation";
 import { TrackMenu } from "./track-menu";
 import { PlaybackTimeline } from "./playback-timeline";
 import { FullName } from "./full-name";
 import { usePlayerPresentation } from "./use-player-presentation";
-type Track = { id: number; name: string };
+const bookmarks = createPlaybackBookmarks();
+type Track = { id: number; name: string; translation?: string };
 type NativeStatus = {
   time: number;
   duration: number;
@@ -29,10 +31,10 @@ type Probe = {
     codec_type: string;
     codec_name: string;
     tags?: { language?: string; title?: string };
-    disposition?: { default?: number };
+    disposition?: { default?: number; forced?: number };
     channels?: number;
   }[];
-  format?: { tags?: Record<string, string> };
+  format?: { duration?: string; tags?: Record<string, string> };
 };
 export function Player({
   playing,
@@ -67,9 +69,11 @@ export function Player({
     [speedMenuOpen, setSpeedMenuOpen] = useState(false),
     [subtitleTrack, setSubtitleTrack] = useState(-1),
     [subtitleFile, setSubtitleFile] = useState<{ url: string; name: string } | null>(null),
+    [saved, setSaved] = useState<TranslationTrack[]>([]),
+    [translating, setTranslating] = useState(false),
     [subtitleWorking, setSubtitleWorking] = useState(false);
   const presentation = usePlayerPresentation(
-    paused, !!message || working || !url || engine === "external" || audioMenuOpen || subtitleMenuOpen || speedMenuOpen || subtitleWorking,
+    paused, translating || !!message || working || !url || engine === "external" || audioMenuOpen || subtitleMenuOpen || speedMenuOpen || subtitleWorking,
     engine === "vlc" && !!url && native !== null && !failed, report,
   );
   const video = useRef<HTMLVideoElement>(null),
@@ -77,12 +81,18 @@ export function Player({
     generation = useRef(0),
     session = useRef(0),
     position = useRef(0),
+    knownDuration = useRef(0),
+    pendingResume = useRef(0),
     lastSaved = useRef(0),
     ended = useRef(false),
     nativeReady = useRef(false),
     nativeSeek = useRef<ReturnType<typeof createNativeSeekHandler> | null>(null),
     nativePlayback = useRef<{ paused: boolean; pending?: Promise<void> }>({ paused: false }),
-    subtitleRequest = useRef(0);
+    subtitleRequest = useRef(0),
+    restoreTranslation = useRef(false),
+    activeStream = useRef("");
+  const playbackKey = `${playing.hash}:${playing.index}`;
+  const translationKey = `torrentcat:translation:${playbackKey}`;
   const torrent = data.torrents.find((t) => t.id === playing.id);
   const download = torrent?.stats?.state === "live" && !torrent.stats.finished ? torrent.stats : null;
   const downloadPercent = download && download.total_bytes > 0
@@ -106,10 +116,17 @@ export function Player({
     }
   };
   const persist = () => {
-    void invoke("save_position", {
-      key: `${playing.hash}:${playing.index}`,
-      position: position.current,
-    }).catch(report);
+    const bookmark = bookmarks.save(playbackKey, position.current, knownDuration.current, ended.current);
+    lastSaved.current = position.current;
+    void invoke("save_position", bookmark).catch(report);
+  };
+  const advance = useRef(onNext);
+  advance.current = onNext;
+  const finish = () => {
+    if (ended.current) return;
+    ended.current = true;
+    persist();
+    advance.current(1);
   };
   useEffect(() => {
     let active = true;
@@ -141,6 +158,10 @@ export function Player({
     setSubtitle("");
     setSubtitleTrack(-1);
     setSubtitleFile(null);
+    setSaved([]);
+    activeStream.current = "";
+    restoreTranslation.current = true;
+    setTranslating(false);
     setSubtitleWorking(false);
     subtitleRequest.current++;
     setMessage("Preparing stream…");
@@ -149,8 +170,10 @@ export function Player({
     setTime(0);
     setDuration(0);
     setVideoSize({ width: 0, height: 0 });
-    position.current =
-      data.profile.positions[`${playing.hash}:${playing.index}`] || 0;
+    knownDuration.current = 0;
+    pendingResume.current = 0;
+    lastSaved.current = 0;
+    position.current = bookmarks.read(playbackKey, data.profile.positions);
     void (async () => {
       try {
         await invoke("native_close");
@@ -160,6 +183,7 @@ export function Player({
           index: playing.index,
         });
         if (gen !== generation.current) return;
+        activeStream.current = translationKey;
         setUrl(next);
         setMessage("");
       } catch (e) {
@@ -174,7 +198,18 @@ export function Player({
       persist();
       void invoke("native_close").catch(() => {});
     };
-  }, [playing.id, playing.index]);
+  }, [playing.id, playing.index, playing.hash]);
+  // stream_file revokes old media URLs. Only request fresh grants after it succeeds.
+  useEffect(() => {
+    if (!url || !complete || activeStream.current !== translationKey) return;
+    const gen = generation.current;
+    void invoke<TranslationTrack[]>("saved_translations", { id: playing.id, index: playing.index })
+      .then((tracks) => {
+        if (gen !== generation.current) return;
+        setSaved((current) => [...current, ...tracks.filter((t) => !current.some((c) => c.name === t.name))]);
+      })
+      .catch((error) => { if (gen === generation.current) report(error); });
+  }, [complete, url, translationKey]);
   useEffect(() => {
     setVideoSize({ width: 0, height: 0 });
     if (!url) return;
@@ -188,6 +223,9 @@ export function Player({
       if (gen !== session.current) return;
       try {
         if (engine === "vlc") {
+          position.current = resumePosition(position.current, knownDuration.current, ended.current);
+          pendingResume.current = position.current;
+          ended.current = false;
           await invoke("native_open", {
             url,
             rect: rect(),
@@ -214,7 +252,7 @@ export function Player({
       }
     })();
     const resize = () => {
-      if (nativeReady.current)
+      if (nativeReady.current && surface.current)
         void invoke("native_resize", { rect: rect() }).catch(report);
     };
     const obs = new ResizeObserver(resize);
@@ -235,47 +273,54 @@ export function Player({
     const gen = generation.current;
     void invoke<Probe>("media_probe", { id: playing.id, index: playing.index })
       .then((v) => {
-        if (gen === generation.current) setProbe(v);
+        if (gen !== generation.current) return;
+        if (!knownDuration.current) knownDuration.current = Number(v.format?.duration) || 0;
+        setProbe(v);
       })
       .catch(() => {});
   }, [complete, playing.id, playing.index]);
-  const advance = useRef(onNext);
-  advance.current = onNext;
   useEffect(() => {
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
+    async function readStatus() {
       const seekToken = nativeSeek.current?.statusToken;
-      if (engine === "vlc" && nativeReady.current && seekToken !== undefined) {
-        const requestSession = session.current;
-        const playback = nativePlayback.current;
-        const pausePending = !!playback.pending;
-        try {
-          const s = await invoke<NativeStatus>("native_action", {
-            action: "status",
-            value: 0,
-          });
-          if (live && requestSession === session.current && seekToken === nativeSeek.current?.statusToken) {
-            setNative(s);
-            setVideoSize((old) => old.width === s.width && old.height === s.height ? old : { width: s.width, height: s.height });
-            setTime(s.time);
-            setDuration(s.duration);
-            position.current = s.time;
-            if (!pausePending && playback === nativePlayback.current) {
-              playback.paused = s.paused;
-              setPaused(s.paused);
-            }
-            if (s.state === 7) {
-              setMessage("VLC could not decode this media.");
-              setFailed(true);
-            }
-            if (s.state === 6 && !ended.current) {
-              ended.current = true;
-              advance.current(1);
-            }
-          }
-        } catch {}
+      if (engine !== "vlc" || !nativeReady.current || seekToken === undefined) return;
+      const requestSession = session.current;
+      const playback = nativePlayback.current;
+      if (playback.pending) return;
+      const s = await invoke<NativeStatus>("native_action", { action: "status", value: 0 });
+      if (!live || requestSession !== session.current || playback !== nativePlayback.current ||
+          seekToken !== nativeSeek.current?.statusToken) return;
+
+      if (s.duration > 0) knownDuration.current = s.duration;
+      // Older profiles can open directly at EOF before a duration is available.
+      // Retry that initial resume once, without skipping to the next episode.
+      const start = pendingResume.current;
+      if (start > 0 && (s.state === 6 || resumePosition(start, knownDuration.current) === 0)) {
+        pendingResume.current = 0;
+        position.current = 0;
+        persist();
+        await control("replay", 0);
+        return;
       }
+      if (s.time > 0 || s.state === 4) pendingResume.current = 0;
+      if (!pendingResume.current) position.current = s.time;
+      setNative(s);
+      setVideoSize((old) => old.width === s.width && old.height === s.height ? old : { width: s.width, height: s.height });
+      setTime(s.time);
+      setDuration(s.duration);
+      playback.paused = s.paused;
+      setPaused(s.paused);
+      if (s.state === 7) {
+        setMessage("VLC could not decode this media.");
+        setFailed(true);
+      }
+      if (s.state === 6) finish();
+    }
+    async function poll() {
+      try {
+        await readStatus();
+      } catch {}
       if (live) timer = setTimeout(poll, 500);
     }
     void poll();
@@ -283,7 +328,7 @@ export function Player({
       live = false;
       clearTimeout(timer);
     };
-  }, [engine, playing.id, playing.index]);
+  }, [engine, playing.id, playing.index, playing.hash]);
   useEffect(() => {
     void invoke("fit_video_window", videoSize).catch(report);
   }, [videoSize, presentation.fullscreen, report]);
@@ -292,7 +337,6 @@ export function Player({
   }, [report]);
   useEffect(() => {
     if (time - lastSaved.current > 5 || time < lastSaved.current - 2) {
-      lastSaved.current = time;
       persist();
     }
   }, [time]);
@@ -301,7 +345,11 @@ export function Player({
       if (!nativeReady.current) return;
       const previous = nativePlayback.current;
       const replay = !previous.pending && (native?.state === 6 || native?.state === 5);
-      if (replay) ended.current = false;
+      if (replay) {
+        ended.current = false;
+        pendingResume.current = 0;
+        position.current = 0;
+      }
       const next: typeof previous = { paused: !replay && !previous.paused };
       const requestSession = session.current;
       nativePlayback.current = next;
@@ -325,6 +373,7 @@ export function Player({
   };
   const seek = (requested: number) => {
     const t = Math.max(0, Math.min(requested, duration || requested));
+    pendingResume.current = 0;
     position.current = t;
     setTime(t);
     if (engine === "vlc") nativeSeek.current?.seek(t);
@@ -340,6 +389,7 @@ export function Player({
   useEffect(() => () => videoClick.cancel(), [videoClick, playing.id, playing.index, engine, url]);
   useEffect(() => {
     const listener = (e: KeyboardEvent) => {
+      if (document.querySelector(".player-page [role=dialog]")) return;
       const h = keyHandler.current;
       if (e.key === "Escape") {
         e.preventDefault();
@@ -406,6 +456,37 @@ export function Player({
       if (gen === generation.current) setWorking(false);
     }
   };
+  const openTranslation = () => {
+    if (!paused && (engine === "builtin" ? !video.current?.paused : nativeReady.current)) toggle();
+    setTranslating(true);
+  };
+  const rememberTranslation = (name: string) => {
+    restoreTranslation.current = false;
+    try { localStorage.setItem(translationKey, name); } catch { /* Storage can be unavailable. */ }
+  };
+  const applyTranslation = async (track: TranslationTrack) => {
+    restoreTranslation.current = false;
+    const gen = generation.current;
+    setSaved((current) => current.some((item) => item.name === track.name) ? current : [...current, track]);
+    if (engine === "vlc") {
+      const loaded = native?.subtitles.find((item) => item.translation === track.url);
+      if (loaded) await control("subtitle", loaded.id);
+      else await invoke("native_subtitle", { url: track.url, label: track.label });
+    } else {
+      subtitleRequest.current++;
+      setSubtitle(track.url);
+    }
+    if (gen === generation.current) rememberTranslation(track.name);
+  };
+  useEffect(() => {
+    if (!restoreTranslation.current || !url || !saved.length || activeStream.current !== translationKey) return;
+    if (engine !== "builtin" && !(engine === "vlc" && nativeReady.current && (native?.state === 3 || native?.state === 4))) return;
+    restoreTranslation.current = false;
+    let remembered = null;
+    try { remembered = localStorage.getItem(translationKey); } catch { /* Use the preferred language. */ }
+    const track = preferredTranslation(saved, remembered, data.profile.prefs.subtitleLanguage);
+    if (track) void applyTranslation(track).catch(report);
+  }, [saved, url, engine, native?.state, translationKey]);
   const addSub = async () => {
     try {
       const path = await open({
@@ -415,6 +496,7 @@ export function Player({
         const gen = generation.current;
         const next = await invoke<string>("subtitle_file", { path });
         if (gen === generation.current) {
+          rememberTranslation("");
           if (engine === "vlc") {
             await invoke("native_subtitle", { url: next });
           } else {
@@ -430,6 +512,17 @@ export function Player({
     }
   };
   const selectSubtitle = async (id: number) => {
+    if (id <= -3) {
+      await applyTranslation(saved[-3 - id]).catch(report);
+      return;
+    }
+    if (engine === "vlc") {
+      const translation = native?.subtitles.find((track) => track.id === id)?.translation;
+      rememberTranslation(saved.find((track) => track.url === translation)?.name ?? "");
+      await control("subtitle", id);
+      return;
+    }
+    rememberTranslation("");
     const request = ++subtitleRequest.current;
     if (id < 0) {
       setSubtitle(id === -2 ? subtitleFile?.url || "" : "");
@@ -453,11 +546,23 @@ export function Player({
     }
   };
   const audioStreams = probe.streams?.filter((stream) => stream.codec_type === "audio") || [];
+  const translations = translationOptions(saved, engine === "vlc" ? native?.subtitles : undefined);
+  const activeTranslation = translations.find((track) => track.url === subtitle);
   return (
     <section
       className={`player-page${presentation.hidden ? " controls-hidden" : ""}`}
       aria-label="Media player"
     >
+      {translating && <TranslationDialog key={playing.hash + ":" + playing.index}
+        playing={playing} streams={probe.streams || []} prefs={data.profile.prefs}
+        unavailable={!complete ? "Wait for this video to finish downloading."
+          : !data.tools.ffmpeg || !data.tools.ffprobe ? "Install FFmpeg and FFprobe to translate subtitles."
+          : !probe.streams ? "Video information is unavailable. Try again after the video loads."
+          : !probe.streams.some((s) => s.codec_type === "video") ? "Choose a video."
+          : Number(probe.format?.duration) > 1800 ? "Choose a video up to 30 minutes long." : ""}
+        close={() => setTranslating(false)}
+        saved={saved}
+        apply={applyTranslation} />}
       <div className="player-toolbar" {...presentation.chromeEvents}>
         {presentation.fullscreen && (
           <Button icon="arrow_back" title="Back to library" onClick={onBack} />
@@ -490,8 +595,8 @@ export function Player({
               if (video.current) {
                 setVideoSize({ width: video.current.videoWidth, height: video.current.videoHeight });
                 setDuration(video.current.duration);
-                if (position.current >= video.current.duration - 1)
-                  position.current = 0;
+                knownDuration.current = video.current.duration;
+                position.current = resumePosition(position.current, knownDuration.current, ended.current);
                 video.current.currentTime = position.current;
                 video.current.volume = volume;
                 video.current.playbackRate = rate;
@@ -506,12 +611,15 @@ export function Player({
               setTime(t);
               position.current = t;
             }}
-            onPlay={() => setPaused(false)}
+            onPlay={() => { ended.current = false; setPaused(false); }}
             onPause={() => setPaused(true)}
-            onDurationChange={() => setDuration(video.current?.duration || 0)}
+            onDurationChange={() => {
+              knownDuration.current = video.current?.duration || 0;
+              setDuration(knownDuration.current);
+            }}
             onWaiting={() => setMessage("Buffering…")}
             onPlaying={() => setMessage("")}
-            onEnded={() => onNext(1)}
+            onEnded={finish}
             onError={() => {
               setMessage(
                 "This format cannot be played by the built-in player. Try Native VLC or prepare a compatible copy after the file finishes downloading.",
@@ -525,7 +633,7 @@ export function Player({
                 default
                 kind="subtitles"
                 src={subtitle}
-                label="Subtitles"
+                label={activeTranslation?.name ?? (subtitleFile?.url === subtitle ? subtitleFile.name : "Subtitles")}
               />
             )}
           </video>
@@ -685,10 +793,12 @@ export function Player({
                 ...(native?.subtitles || []).filter((track) => track.id !== -1).map((track) => ({
                   ...track, name: track.name || `Track ${track.id}`,
                 })),
+                ...translations,
               ]}
               selected={native?.subtitleTrack ?? -1}
               onOpenChange={setSubtitleMenuOpen}
-              onSelect={(id) => void control("subtitle", id)}
+              onSelect={(id) => void selectSubtitle(id)}
+              onTranslate={openTranslation}
               onAddFile={() => void addSub()}
             />
           )}
@@ -698,6 +808,7 @@ export function Player({
               label="Subtitles" icon="subtitles"
               tracks={[
                 { id: -1, name: "Off" },
+                ...translations,
                 ...(subtitleFile ? [{ id: -2, name: subtitleFile.name, detail: "Subtitle file" }] : []),
                 ...(probe.streams || []).filter((stream) => stream.codec_type === "subtitle").map((track, index) => ({
                   id: track.index,
@@ -705,10 +816,11 @@ export function Player({
                   detail: track.codec_name.toUpperCase(),
                 })),
               ]}
-              selected={subtitleTrack}
+              selected={activeTranslation?.id ?? subtitleTrack}
               disabled={subtitleWorking}
               onOpenChange={setSubtitleMenuOpen}
               onSelect={(id) => void selectSubtitle(id)}
+              onTranslate={openTranslation}
               onAddFile={() => void addSub()}
             />
           )}

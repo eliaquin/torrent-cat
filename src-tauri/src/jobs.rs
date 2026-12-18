@@ -22,7 +22,7 @@ pub fn tools() -> Value {
         "vlc": Path::new(crate::native::VLC_ROOT).join("lib/libvlc.dylib").is_file(),
     })
 }
-async fn run(name: &str, args: Vec<String>, seconds: u64) -> Result<Vec<u8>> {
+pub(crate) async fn run(name: &str, args: Vec<String>, seconds: u64) -> Result<Vec<u8>> {
     let exe =
         tool(name).with_context(|| format!("{name} is unavailable. Install FFmpeg or use VLC."))?;
     let output = tokio::time::timeout(
@@ -42,7 +42,7 @@ async fn run(name: &str, args: Vec<String>, seconds: u64) -> Result<Vec<u8>> {
     }
     Ok(output.stdout)
 }
-fn args(a: &[&str]) -> Vec<String> {
+pub(crate) fn args(a: &[&str]) -> Vec<String> {
     a.iter().map(|v| v.to_string()).collect()
 }
 pub async fn probe(core: &Core, id: usize, index: usize) -> Result<Value> {
@@ -120,7 +120,7 @@ pub async fn preview(core: &Core, id: usize, index: usize, time: f64) -> Result<
     Ok(result.ok().filter(|bytes| bytes.starts_with(&[0xff, 0xd8]) && bytes.len() <= 256 * 1024))
 }
 
-async fn cache_key(path: &Path, kind: &str) -> Result<String> {
+pub(crate) async fn cache_key(path: &Path, kind: &str) -> Result<String> {
     let m = tokio::fs::metadata(path).await?;
     let mut h = Sha256::new();
     h.update(format!(
@@ -180,7 +180,7 @@ pub async fn convert(core: &Core, id: usize, index: usize, audio: Option<usize>)
         .grant(Source::Local(out, "video/mp4".into()))
         .await)
 }
-pub async fn subtitle(core: &Core, path: String) -> Result<String> {
+pub async fn subtitle_text(path: String) -> Result<String> {
     let p = PathBuf::from(path);
     let ext = p
         .extension()
@@ -204,6 +204,10 @@ pub async fn subtitle(core: &Core, path: String) -> Result<String> {
     } else {
         text
     };
+    Ok(text)
+}
+pub async fn subtitle(core: &Core, path: String) -> Result<String> {
+    let text = subtitle_text(path).await?;
     let dir = core.directory.join("subtitles");
     tokio::fs::create_dir_all(&dir).await?;
     let out = dir.join(format!("{}.vtt", uuid::Uuid::new_v4()));

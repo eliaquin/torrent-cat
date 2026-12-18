@@ -3,11 +3,12 @@ import { Icon } from "./ui";
 
 export type TrackOption = { id: number; name: string; detail?: string };
 
-export function TrackMenu({ tracks, selected, disabled, onSelect, onOpenChange, label, icon, onAddFile, triggerLabel, className = "" }: {
+export function TrackMenu({ tracks, selected, disabled, onSelect, onOpenChange, label, icon, onAddFile, onTranslate, triggerLabel, className = "" }: {
   label: "Audio" | "Subtitles" | "Playback speed";
   triggerLabel?: string;
   className?: string;
   icon?: string;
+  onTranslate?: () => void;
   onAddFile?: () => void;
   tracks: TrackOption[];
   selected: number;
@@ -96,6 +97,9 @@ export function TrackMenu({ tracks, selected, disabled, onSelect, onOpenChange, 
             <button role="menuitem" tabIndex={-1} type="button" onClick={() => { close(); onAddFile(); }}>
               <Icon name="add" /><span>Add subtitle file…</span>
             </button>
+            {onTranslate && <button role="menuitem" tabIndex={-1} type="button" onClick={() => { close(); onTranslate(); }}>
+              <Icon name="subtitles" /><span>Translate subtitles…</span>
+            </button>}
           </div>}
         </div>
       )}

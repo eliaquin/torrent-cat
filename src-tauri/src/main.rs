@@ -14,6 +14,7 @@ mod playback;
 mod power;
 #[cfg(test)]
 mod tracker_tests;
+mod translation;
 mod watcher;
 mod youtube;
 use core::{Core, Preferences};
@@ -45,6 +46,7 @@ struct AppState {
     inputs: std::sync::Mutex<inbox::Inbox>,
     power: tokio::sync::Mutex<power::PlaybackPower>,
     youtube: youtube::Downloads,
+    translation: translation::Task,
 }
 #[tauri::command]
 async fn snapshot(s: tauri::State<'_, AppState>) -> Cmd<Value> {
@@ -124,6 +126,11 @@ async fn select_files(s: tauri::State<'_, AppState>, id: usize, files: Vec<usize
 }
 #[tauri::command]
 async fn preferences(s: tauri::State<'_, AppState>, prefs: Preferences) -> Cmd<()> {
+    if [&prefs.transcription_model, &prefs.translation_model, &prefs.subtitle_language]
+        .iter().any(|value| value.trim().is_empty() || value.trim().starts_with("sk-"))
+    {
+        return Err("Enter a language and model IDs. Use the API key field for credentials.".into());
+    }
     if !std::path::Path::new(&prefs.download_path).is_dir() {
         return Err("Choose an existing download folder".into());
     }
@@ -305,11 +312,12 @@ async fn native_open(
 async fn native_subtitle(
     s: tauri::State<'_, AppState>,
     url: String,
+    label: Option<String>,
 ) -> Cmd<Value> {
     if !s.core.media.authorized(&url).await {
         return Err("Subtitle session expired".into());
     }
-    on_player(move || native::subtitle(url)).await
+    on_player(move || native::subtitle(url, label)).await
 }
 #[tauri::command]
 async fn native_close() -> Cmd<Value> {
@@ -481,6 +489,7 @@ fn main() {
                 inputs: std::sync::Mutex::new(inbox),
                 power: tokio::sync::Mutex::new(power::PlaybackPower::default()),
                 youtube: youtube::Downloads::default(),
+                translation: translation::Task::default(),
             });
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
@@ -517,6 +526,10 @@ fn main() {
             media_convert,
             media_poster,
             media_preview,
+            translation::openai_key,
+            translation::translate_subtitles,
+            translation::cancel_translation,
+            translation::saved_translations,
             subtitle_file,
             subtitle_embedded,
             create_torrent,

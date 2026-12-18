@@ -1,6 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { shouldHideControls, CONTROL_IDLE_MS, resolvePlaybackEngine, createNativeSeekHandler, createVideoClickHandler, handlePlayerEscape } from "../src/player-controls.ts";
+import { shouldHideControls, CONTROL_IDLE_MS, resolvePlaybackEngine, createNativeSeekHandler, createPlaybackBookmarks, createVideoClickHandler, handlePlayerEscape, preferredTranslation, resumePosition, translationOptions } from "../src/player-controls.ts";
+
+test("finishing a video clears its resume point even before the next library snapshot", () => {
+  const bookmarks = createPlaybackBookmarks();
+  const snapshot = { "show:0": 1416, "show:1": 315 };
+  assert.equal(bookmarks.read("show:0", snapshot), 1416);
+  // VLC may stop its clock early or no longer report the duration at EOF.
+  assert.deepEqual(bookmarks.save("show:0", 1418, 0, true), { key: "show:0", position: 0 });
+  assert.equal(bookmarks.read("show:0", snapshot), 0);
+  assert.equal(bookmarks.read("show:1", snapshot), 315);
+  bookmarks.save("show:0", 19, 1420, false);
+  assert.equal(bookmarks.read("show:0", snapshot), 19);
+});
+
+test("leaving on the final frame before the end event and opening old bookmarks both start at zero", () => {
+  const bookmarks = createPlaybackBookmarks();
+  assert.equal(bookmarks.save("clip:0", 59.6, 60, false).position, 0);
+  assert.equal(resumePosition(59.6, 60), 0);
+  assert.equal(resumePosition(60, 60), 0);
+  assert.equal(resumePosition(60.1, 60), 0);
+  assert.equal(resumePosition(58.9, 60), 58.9);
+  assert.equal(resumePosition(25, 0), 25);
+});
+
+test("reopening selects the saved name across fresh media URLs and honors switching away", () => {
+  const spanish = { name: "Spanish (Latin America) · Audio 1 · abc12345", label: "Español", url: "new-url" };
+  const french = { name: "French · Audio 1 · 12345678", label: "French", url: "another-url" };
+  const tracks = [french, spanish];
+  assert.equal(preferredTranslation(tracks, null, "Spanish (Latin America)"), spanish);
+  assert.equal(preferredTranslation(tracks, french.name, "Spanish (Latin America)"), french);
+  assert.equal(preferredTranslation(tracks, "", "Spanish (Latin America)"), undefined);
+  assert.equal(preferredTranslation([spanish], null, "Spanish"), spanish);
+  assert.equal(preferredTranslation([], spanish.name, "Spanish"), undefined);
+});
+
+test("saved tracks stay available in the menu without duplicating loaded VLC tracks", () => {
+  const tracks = ["one", "two"].map((url) => ({ name: url, label: "Español", url }));
+  const options = translationOptions(tracks);
+  assert.deepEqual(options.map((t) => t.id), [-3, -4]);
+  assert.deepEqual(translationOptions(tracks, [{ translation: "one" }]), [options[1]]);
+  assert.equal(translationOptions(tracks, [{ translation: "old-session" }]).length, 2);
+});
 
 test("rapid VLC scrubbing sends only the last position and invalidates older polls", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
