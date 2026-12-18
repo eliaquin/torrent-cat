@@ -1694,3 +1694,16 @@ input[type="range"] {
 .translation-options p { margin: 0; color: #53565a; font-size: 13px; }
 .translation-options [role="alert"] { color: var(--danger-text); }
 .translation-options [role="status"] { font-weight: 600; color: #00695c; }
+
+.preferences-page .profile-select { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.translation-profile { display: grid; gap: 5px; }
+.translation-estimate {
+  display: grid;
+  gap: 4px;
+  background: #e0e8e6;
+  border-radius: 7px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.translation-estimate strong { color: #18584e; }
+.translation-estimate p { line-height: 1.4; }

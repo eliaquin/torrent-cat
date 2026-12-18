@@ -9,6 +9,7 @@ export type Preferences = {
   autoAddTorrents: boolean;
   subtitleLanguage: string;
   subtitleMaxMinutes: number;
+  subtitleProfile: import("./subtitle-profiles").SubtitleProfile;
   transcriptionModel: string;
   translationModel: string;
   globalTrackers: string[];

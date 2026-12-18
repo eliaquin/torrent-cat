@@ -19,6 +19,10 @@ Copyright Google LLC. Licensed under the Apache License, Version 2.0.
 Source: https://github.com/google/material-design-icons
 License: [Apache 2.0](licenses/Apache-2.0.txt)
 
+## Speech detection
+
+[earshot](https://github.com/pykeio/earshot) 2.0.0 by the Earshot contributors provides local voice activity detection. Used under [Apache 2.0](licenses/Apache-2.0.txt).
+
 ## Optional media tools
 
 VLC and FFmpeg are discovered on the user's machine and are not redistributed in this app bundle. Their licenses and build configurations are provided by their respective installations.

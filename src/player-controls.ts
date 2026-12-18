@@ -29,7 +29,7 @@ export function subtitleDurationError(seconds: number, maxMinutes: number) {
   return "";
 }
 
-export type TranslationTrack = { url: string; name: string; label: string };
+export type TranslationTrack = { warnings?: number; url: string; name: string; label: string };
 
 export function preferredTranslation(tracks: TranslationTrack[], remembered: string | null, language: string) {
   // An empty string means the viewer explicitly switched away from translations.

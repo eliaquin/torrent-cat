@@ -4,6 +4,24 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type { Playing, Preferences } from "./types";
 import type { TranslationTrack } from "./player-controls";
 import { Button, Dialog } from "./ui";
+import { estimateSubtitles, subtitleProfiles, type SubtitleProfile, type TranscriptStatus } from "./subtitle-profiles";
+
+function ProfileSelect({ value, onChange, disabled = false, label }: {
+  value: SubtitleProfile;
+  onChange: (profile: SubtitleProfile) => void;
+  disabled?: boolean;
+  label: string;
+}) {
+  return <>
+    <label className="profile-select">{label}
+      <select className="text-input" disabled={disabled} value={value}
+        onChange={(e) => onChange(e.target.value as SubtitleProfile)}>
+        {Object.entries(subtitleProfiles).map(([id, info]) => <option key={id} value={id}>{info.name}</option>)}
+      </select>
+    </label>
+    <p>{subtitleProfiles[value].note}</p>
+  </>;
+}
 
 export function SubtitleSettings({ prefs, update, report }: {
   prefs: Preferences;
@@ -39,6 +57,10 @@ export function SubtitleSettings({ prefs, update, report }: {
       <p role="status">{saved ? "Key saved in macOS Keychain." : "Keys are stored in macOS Keychain."} API usage is billed separately.</p>
     </div>
     <div className="preference">
+      <ProfileSelect label="Default processing profile" value={prefs.subtitleProfile}
+        onChange={(subtitleProfile) => void update({ ...prefs, subtitleProfile })} />
+    </div>
+    <div className="preference">
       <label htmlFor="subtitleMaxMinutes">Maximum video length (minutes)</label>
       <div className="path-selector-controls">
         <input id="subtitleMaxMinutes" className="text-input" type="number" min={0} step={1}
@@ -58,7 +80,7 @@ export function SubtitleSettings({ prefs, update, report }: {
     </div>
     {([
       ["subtitleLanguage", "Translate into", "Enter a language or regional variant, such as Spanish (Latin America)."],
-      ["transcriptionModel", "Transcription model", "Use an Audio Transcriptions model ID. gpt-transcribe uses estimated timing. whisper-1 provides segment times until February 26, 2027."],
+      ["transcriptionModel", "Transcription model", "Use an Audio Transcriptions model ID. gpt-transcribe uses locally detected speech boundaries. Timing within continuous speech is estimated."],
       ["translationModel", "Translation model", "GPT-6.3 Astra uses its lowest reasoning effort (low). Other models must support Structured Outputs in the Responses API."],
     ] as const).map(([field, label, note]) => (
       <div className="preference" key={field}>
@@ -86,9 +108,10 @@ export function SubtitleSettings({ prefs, update, report }: {
 
 type Stream = { index: number; codec_type: string; codec_name: string; tags?: { language?: string; title?: string }; disposition?: { forced?: number } };
 
-export function TranslationDialog({ playing, streams, prefs, unavailable, saved, close, apply }: {
+export function TranslationDialog({ playing, streams, prefs, seconds, unavailable, saved, close, apply }: {
   playing: Playing;
   streams: Stream[];
+  seconds: number;
   prefs: Preferences;
   unavailable: string;
   saved: TranslationTrack[];
@@ -100,6 +123,9 @@ export function TranslationDialog({ playing, streams, prefs, unavailable, saved,
   const [chosen, setSource] = useState<string | null>(null);
   const source = chosen ?? String((subtitles.find((s) => !s.disposition?.forced) ?? audio[0] ?? subtitles[0])?.index ?? "file");
   const [path, setPath] = useState("");
+  const [profile, setProfile] = useState(prefs.subtitleProfile);
+  const [transcript, setTranscript] = useState<TranscriptStatus>("new");
+  const [completed, setCompleted] = useState<TranslationTrack | null>(null);
   const [language, setLanguage] = useState(prefs.subtitleLanguage);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -115,6 +141,18 @@ export function TranslationDialog({ playing, streams, prefs, unavailable, saved,
       if (token.current) void invoke("cancel_translation", { token: token.current }).catch(() => {});
     };
   }, []);
+  useEffect(() => {
+    let active = true;
+    setTranscript("new");
+    if (fromAudio && !unavailable) {
+      void invoke<TranscriptStatus>("transcript_status", { id, index, stream: selected.index })
+        .then((value) => { if (active) setTranscript(value); })
+        .catch((e) => { if (active) setError(String(e)); });
+    }
+    return () => { active = false; };
+  }, [id, index, source, unavailable, prefs.transcriptionModel]);
+  const needsAudio = fromAudio && transcript !== "saved";
+  const estimate = estimateSubtitles(seconds, profile, prefs.translationModel, needsAudio ? prefs.transcriptionModel : undefined);
   const pick = async () => {
     try {
       const file = await open({ filters: [{ name: "Subtitles", extensions: ["srt", "vtt"] }] });
@@ -136,14 +174,27 @@ export function TranslationDialog({ playing, streams, prefs, unavailable, saved,
     progress.onmessage = setStatus;
     try {
       const request = {
-        id, index, token: token.current, language: language.trim(),
+        id, index, profile, token: token.current, language: language.trim(),
         source: selected ? { kind: fromAudio ? "audio" : "embedded", stream: selected.index } : { kind: "file", path },
       };
       const track = await invoke<TranslationTrack>("translate_subtitles", { request, progress });
-      if (mounted.current) await load(track);
+      if (mounted.current) {
+        if (track.warnings) {
+          setCompleted(track);
+          await apply(track);
+        } else await load(track);
+      }
     } catch (e) { setError(String(e)); }
     finally { token.current = null; setStatus(""); }
   };
+  if (completed) return <Dialog title="Subtitles saved" close={close}>
+    <p>Timing or reading speed may need attention on {completed.warnings} {completed.warnings === 1 ? "line" : "lines"}. The translation is saved on this Mac.</p>
+    {error && <div role="alert">{error}</div>}
+    <div className="dialog-actions">
+      {error && <Button onClick={() => void load(completed)}>Try loading again</Button>}
+      <Button className="shelf-primary" onClick={close}>Done</Button>
+    </div>
+  </Dialog>;
   return <Dialog title="Translate subtitles" close={close}>
     <div className="translation-options">
       {saved.length > 0 && <label>Saved on this Mac
@@ -165,15 +216,22 @@ export function TranslationDialog({ playing, streams, prefs, unavailable, saved,
         <label>Translate into
           <input className="text-input" disabled={!!status} value={language} maxLength={96} onChange={(e) => setLanguage(e.target.value)} />
         </label>
-        <p>{fromAudio
-          ? `OpenAI will receive the selected audio in sections (${prefs.transcriptionModel}) and the full transcript (${prefs.translationModel}). ${["whisper-1","gpt-4o-transcribe-diarize"].includes(prefs.transcriptionModel) ? "Uses segment times." : "Timing is approximate."}`
-          : `OpenAI will receive only the subtitle text (${prefs.translationModel}). Original timings are preserved.`} API charges apply. The translation is saved on this Mac.</p>
+        <div className="translation-profile">
+          <ProfileSelect label="Processing profile" value={profile} onChange={setProfile} disabled={!!status} />
+        </div>
+        <div className="translation-estimate">
+          <strong>{estimate == null ? "Estimate unavailable for these models" : `Estimated cost · US$${Math.max(0.01, estimate).toFixed(2)}`}</strong>
+          <p>{needsAudio
+            ? `${transcript === "partial" ? "Resumes saved progress. " : ""}OpenAI receives speech clips (${prefs.transcriptionModel}) and text (${prefs.translationModel}). ${["whisper-1", "gpt-4o-transcribe-diarize"].includes(prefs.transcriptionModel) ? "Uses segment times." : "Speech timing is approximate."}`
+            : `${fromAudio ? "Reuses the saved transcript." : "Keeps original timing."} Only text goes to OpenAI (${prefs.translationModel}).`}</p>
+          <p>API charges vary with dialogue and retries.{estimate != null && " Estimate assumes 14 lines per minute for the full video."} Progress and transcripts are saved on this Mac. Repeat these settings to resume.</p>
+        </div>
       </>}
       {status && <div role="status">{status}</div>}
       {error && <div role="alert">{error}</div>}
     </div>
     <div className="dialog-actions">
-      <Button onClick={close}>{status ? "Cancel translation" : "Close"}</Button>
+      <Button onClick={close}>{status ? "Stop and save progress" : "Close"}</Button>
       {!unavailable && <Button className="shelf-primary" onClick={() => void generate()}
         disabled={!!status || !language.trim() || language.trim().startsWith("sk-") || (!selected && !path)}>Translate</Button>}
     </div>

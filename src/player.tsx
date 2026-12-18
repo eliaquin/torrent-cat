@@ -554,7 +554,7 @@ export function Player({
       aria-label="Media player"
     >
       {translating && <TranslationDialog key={playing.hash + ":" + playing.index}
-        playing={playing} streams={probe.streams || []} prefs={data.profile.prefs}
+        playing={playing} streams={probe.streams || []} prefs={data.profile.prefs} seconds={Number(probe.format?.duration)}
         unavailable={!complete ? "Wait for this video to finish downloading."
           : !data.tools.ffmpeg || !data.tools.ffprobe ? "Install FFmpeg and FFprobe to translate subtitles."
           : !probe.streams ? "Video information is unavailable. Try again after the video loads."

@@ -1,5 +1,11 @@
 mod api;
+mod checkpoint;
 mod cues;
+mod pipeline;
+mod speech;
+mod voice;
+use checkpoint::Checkpoint;
+pub use pipeline::Profile;
 
 use crate::{AppState, core::Core, jobs, media::Source};
 use anyhow::{Context, Result, ensure};
@@ -95,6 +101,8 @@ pub struct Request {
     id: usize,
     index: usize,
     language: String,
+    #[serde(default)]
+    profile: Option<Profile>,
     source: Input,
     token: Uuid,
 }
@@ -104,6 +112,7 @@ pub struct Track {
     name: String,
     label: String,
     url: String,
+    warnings: usize,
 }
 
 // Both newly generated and previously saved filenames begin with the target language.
@@ -118,6 +127,7 @@ fn language_label(name: &str) -> &str {
 
 async fn track(core: &Core, path: PathBuf, name: String) -> Track {
     Track {
+        warnings: 0,
         label: language_label(&name).to_owned(),
         name,
         url: core
@@ -197,6 +207,28 @@ async fn list_translations(core: &Core, id: usize, index: usize) -> Result<Vec<T
     }
     saved.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(saved)
+}
+
+#[tauri::command]
+pub async fn transcript_status(
+    s: State<'_, AppState>,
+    id: usize,
+    index: usize,
+    stream: usize,
+) -> crate::Cmd<&'static str> {
+    let dir = directory(&s.core, id, index).map_err(crate::err)?;
+    let path = s.core.file_path(id, index, true).map_err(crate::err)?;
+    let model = s
+        .core
+        .profile
+        .lock()
+        .await
+        .prefs
+        .transcription_model
+        .clone();
+    speech::status(&dir, &path, stream, &model)
+        .await
+        .map_err(crate::err)
 }
 
 #[tauri::command]
@@ -291,29 +323,40 @@ async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Resul
             cues::parse(std::str::from_utf8(&bytes)?)?
         }
         Input::Audio { stream } => {
-            // Bound PCM memory independently of the user’s video length limit.
-            const WINDOW_SECONDS: usize = 30 * 60;
-            let seconds = duration.ceil() as usize;
-            let mut transcript = Vec::new();
-            for start in (0..seconds).step_by(WINDOW_SECONDS) {
-                let length = WINDOW_SECONDS.min(seconds - start);
-                let bytes = {
-                    let _permit = core.jobs.acquire().await?;
-                    extract(&path, stream, Some((start, length)))
-                        .await
-                        .context("Could not extract this audio track")?
-                };
-                client
-                    .transcribe(&prefs.transcription_model, &bytes, start, &mut transcript)
-                    .await?;
+            let model = &prefs.transcription_model;
+            let cache = speech::checkpoint(&dir, &path, stream, model).await?;
+            let tag = probe["streams"]
+                .as_array()
+                .and_then(|streams| streams.iter().find(|item| item["index"] == stream))
+                .and_then(|track| track["tags"]["language"].as_str())
+                .unwrap_or("");
+            speech::Audio {
+                path: &path,
+                stream,
+                model,
+                duration,
+                tag,
             }
-            ensure!(!transcript.is_empty(), "No dialogue detected on this track");
-            transcript
+            .run(core, &client, &cache)
+            .await?
         }
     };
-    let text = client
-        .translate(&prefs.translation_model, lang, &cues)
-        .await?;
+    let profile = req.profile.unwrap_or(prefs.subtitle_profile);
+    let cache = Checkpoint::new(
+        &dir,
+        "translation",
+        (&cues, lang, &prefs.translation_model, profile),
+    )?;
+    let (text, warnings) = pipeline::Translator {
+        model: &prefs.translation_model,
+        language: lang,
+        profile,
+        client: &client,
+        cues: &cues,
+        cache: &cache,
+    }
+    .run()
+    .await?;
     ensure!(
         dir == directory(core, req.id, req.index)?
             && path == core.file_path(req.id, req.index, true)?,
@@ -321,14 +364,18 @@ async fn generate(core: &Core, req: Request, progress: Channel<String>) -> Resul
     );
     tokio::fs::create_dir_all(&dir).await?;
     let name = format!(
-        "{lang} · {description} · {}",
+        "{lang} · {description} · {} · {}",
+        profile.label(),
         &req.token.simple().to_string()[..8]
     );
     let target = dir.join(format!("{name}.vtt"));
     let temp = tempfile::NamedTempFile::new_in(&dir)?;
     tokio::fs::write(temp.path(), text).await?;
     temp.persist_noclobber(&target)?;
-    Ok(track(core, target, name).await)
+    cache.remove().await;
+    let mut result = track(core, target, name).await;
+    result.warnings = warnings;
+    Ok(result)
 }
 
 async fn extract(
@@ -496,6 +543,18 @@ mod tests {
             serde_json::from_value(json!({"videoEngine":"builtin","openaiKey":"never-store"}))
                 .unwrap();
         assert_eq!(prefs.subtitle_max_minutes, 30);
+        assert_eq!(prefs.subtitle_profile, Profile::Balanced);
+        for name in ["economy", "balanced", "quality"] {
+            let parsed: crate::Preferences =
+                serde_json::from_value(json!({"subtitleProfile":name})).unwrap();
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap()["subtitleProfile"],
+                name
+            );
+        }
+        assert!(
+            serde_json::from_value::<crate::Preferences>(json!({"subtitleProfile":"bad"})).is_err()
+        );
         for minutes in [0, 15, 120] {
             let custom: crate::Preferences =
                 serde_json::from_value(json!({"subtitleMaxMinutes":minutes})).unwrap();

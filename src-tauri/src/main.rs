@@ -528,6 +528,7 @@ fn main() {
             media_preview,
             translation::openai_key,
             translation::translate_subtitles,
+            translation::transcript_status,
             translation::cancel_translation,
             translation::saved_translations,
             subtitle_file,

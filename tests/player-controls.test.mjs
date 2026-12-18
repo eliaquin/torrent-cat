@@ -1,4 +1,5 @@
 import test from "node:test";
+import { estimateSubtitles, subtitleProfiles } from "../src/subtitle-profiles.ts";
 import assert from "node:assert/strict";
 import { shouldHideControls, CONTROL_IDLE_MS, resolvePlaybackEngine, createNativeSeekHandler, createPlaybackBookmarks, createVideoClickHandler, handlePlayerEscape, preferredTranslation, resumePosition, subtitleDurationError, translationOptions } from "../src/player-controls.ts";
 
@@ -223,4 +224,16 @@ test("explicit built-in and external player choices are preserved", () => {
     assert.equal(resolvePlaybackEngine("builtin", available), "builtin");
     assert.equal(resolvePlaybackEngine("external", available), "external");
   }
+});
+
+test("subtitle estimates account for review and reused speech", () => {
+  const model = "gpt-6.3-astra";
+  assert.deepEqual(Object.keys(subtitleProfiles), ["economy", "balanced", "quality"]);
+  const amounts = Object.keys(subtitleProfiles).map((profile) => estimateSubtitles(7200, profile, model));
+  assert.ok(amounts[0] > 0 && amounts[0] < amounts[1] && amounts[1] < amounts[2]);
+  const audio = estimateSubtitles(7200, "balanced", model, "gpt-transcribe");
+  assert.ok(Math.abs(audio - amounts[1] - 0.54) < 0.0001);
+  assert.equal(estimateSubtitles(NaN, "balanced", model), null);
+  assert.equal(estimateSubtitles(7200, "balanced", "unknown"), null);
+  assert.equal(estimateSubtitles(7200, "balanced", model, "unknown"), null);
 });
